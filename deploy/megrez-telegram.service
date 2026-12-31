@@ -1,0 +1,28 @@
+[Unit]
+Description=Megrez Telegram Bot (Node.js + Mizar Bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=megrez
+Group=megrez
+WorkingDirectory=/opt/megrez
+Environment=NODE_ENV=production
+Environment=HOME=/var/lib/megrez
+Environment=MEGREZ_HOME=/var/lib/megrez/.megrez
+Environment=MIZAR_HOME=/var/lib/megrez/.mizar
+# Optionally pin an explicit mizar binary path installed via `pnpm run setup:mizar`:
+# Environment=MIZAR_BIN=/var/lib/megrez/.mizar/cache/sdk/v0.2.6/mizar
+EnvironmentFile=/etc/megrez/env
+ExecStart=/usr/bin/node /opt/megrez/apps/telegram/dist/index.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+# Basic hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

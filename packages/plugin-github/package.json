@@ -1,0 +1,28 @@
+{
+  "name": "@megrez/plugin-github",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Auto-detect GitHub repository links in group chats and hand off quick repo + README summary to Megrez bots",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@megrez/core": "workspace:*",
+    "@megrez/plugin-web-research": "workspace:*",
+    "cordis": "^3.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

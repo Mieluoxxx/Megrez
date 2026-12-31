@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "\"$HOME/.local/bin/megrez\" hook session-start --engine mizar"
+        ],
+        "timeout_ms": 5000
+      }
+    ]
+  }
+}

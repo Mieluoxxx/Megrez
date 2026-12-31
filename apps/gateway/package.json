@@ -1,0 +1,29 @@
+{
+  "name": "@megrez/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "megrez-gateway": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@megrez/channel-snowluma": "workspace:*",
+    "@megrez/channel-telegram": "workspace:*",
+    "@megrez/core": "workspace:*",
+    "@megrez/plugin-fish-tts": "workspace:*",
+    "@megrez/plugin-github": "workspace:*",
+    "@megrez/plugin-obscura": "workspace:*",
+    "@megrez/plugin-persona-state": "workspace:*",
+    "@megrez/plugin-web-research": "workspace:*",
+    "@megrez/plugin-x": "workspace:*",
+    "cordis": "^3.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

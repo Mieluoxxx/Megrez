@@ -1,0 +1,26 @@
+node_modules/
+dist/
+.megrez/
+.megrez-release.json
+.layerfs
+*.tsbuildinfo
+.DS_Store
+references/
+/plugins/
+/references/
+/.evals/
+
+# Node-specific external Koishi plugin checkout (e.g. on tuf)
+packages/koishi-plugin-x/
+
+# Credentials, tokens, and runtime configs (never commit)
+.env
+.env.*
+!.env.example
+megrez.yml
+control-plane.json
+config.json
+deploy/fleet-hosts.json
+*.pem
+*.key
+secrets/

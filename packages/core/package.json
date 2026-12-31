@@ -1,0 +1,28 @@
+{
+  "name": "@megrez/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mizar/sdk": "https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.4/mizar-sdk-v0.4.4.tgz",
+    "cordis": "^3.18.1",
+    "croner": "^11.2.1",
+    "js-yaml": "^4.1.0",
+    "undici": "^6.29.2"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "identity": "You are Megrez, a responsive, thoughtful AI companion and assistant running on a Mizar-powered plugin runtime. Respond in the same language as the user unless asked otherwise.",
+  "enableSamplePlugin": false,
+  "pluginDirs": [],
+  "users": [
+    {
+      "id": "owner",
+      "name": "主人",
+      "role": "owner",
+      "identity": "Megrez 的使用者与管理员。",
+      "accounts": {
+        "qq": ["100000001"],
+        "telegram": ["123456789"],
+        "cli": ["local"]
+      }
+    }
+  ],
+  "bots": [
+    {
+      "id": "assistant",
+      "name": "Megrez Assistant",
+      "aliases": ["Megrez", "Assistant"],
+      "identity": "You are Megrez, a responsive, thoughtful AI companion and assistant.",
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "reasoningEffort": "low"
+    }
+  ],
+  "defaultBotId": "assistant",
+  "rooms": [
+    {
+      "id": "dm-assistant",
+      "name": "DM with Assistant",
+      "kind": "dm",
+      "users": ["owner"],
+      "bots": ["assistant"]
+    },
+    {
+      "id": "team-room",
+      "name": "Team Group",
+      "kind": "group",
+      "accessPolicy": "owner_only",
+      "channelLink": {
+        "channel": "qq",
+        "externalId": "200000001",
+        "enabled": true,
+        "replyPolicy": "mention"
+      },
+      "users": ["owner"],
+      "bots": ["assistant"]
+    }
+  ],
+  "bindings": [],
+  "channels": {
+    "telegram": {
+      "token": "123456:replace-with-your-bot-token",
+      "groupPolicy": "mention",
+      "allowedUsers": ["123456789"],
+      "allowedChats": [],
+      "streamEditIntervalMs": 800,
+      "showToolStatus": true
+    },
+    "qq": {
+      "url": "ws://127.0.0.1:3001",
+      "token": "replace-with-onebot-access-token",
+      "selfId": "100000002",
+      "aliases": ["Megrez", "Assistant"],
+      "allowedGroups": ["200000001"],
+      "allowedPrivateUsers": ["100000001"],
+      "owners": ["100000001"],
+      "groupPolicy": "mention"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "megrez-session-hook": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/megrez hook session-start --engine agy",
+        "timeout": 10
+      }
+    ]
+  }
+}

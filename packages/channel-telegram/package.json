@@ -1,0 +1,27 @@
+{
+  "name": "@megrez/channel-telegram",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@megrez/core": "workspace:*",
+    "@mizar/sdk": "https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.4/mizar-sdk-v0.4.4.tgz",
+    "grammy": "^1.35.0",
+    "https-proxy-agent": "^7.0.6",
+    "cordis": "^3.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

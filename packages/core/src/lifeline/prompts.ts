@@ -1,0 +1,125 @@
+import type { Context } from "cordis";
+import type { MaterializedBotBundle } from "../bot-bundle.js";
+import type { MegrezBotConfig } from "../config.js";
+import type { EngineTurn } from "./turn.js";
+import { sessionToolPolicy } from "./tool-policy.js";
+
+export function botProfile(
+  bot: MegrezBotConfig,
+  hostId: string,
+  tier: string,
+  cwd: string,
+  extraPromptSection?: string,
+) {
+  const profileLines = [
+    "<bot_profile>",
+    `Name: ${bot.name} (address=${bot.id}@${hostId}, tier=${tier}, engine=${bot.engine ?? "mizar"}, cwd=${cwd}${bot.role ? `, role=${bot.role}` : ""})`,
+  ];
+  if (bot.identity) profileLines.push("", bot.identity);
+  if (bot.personality) {
+    profileLines.push("", `Style / Personality: ${bot.personality}`);
+  }
+  if (extraPromptSection) {
+    profileLines.push("", extraPromptSection);
+  }
+  profileLines.push("</bot_profile>");
+  return profileLines.join("\n");
+}
+
+export class SessionPrompts {
+  private readonly frozenMemory = new Set<string>();
+  private readonly hookSections = new Map<string, Set<string>>();
+  private readonly snapshots = new Map<string, {
+    profileContent: string;
+    chatCtxContent: string | null;
+    toolPolicySig: string;
+    sections: Map<string, { content: string; order: number }>;
+  }>();
+
+  resetMemory(sessionId: string) {
+    this.frozenMemory.delete(sessionId);
+  }
+
+  clear(sessionId: string) {
+    this.frozenMemory.delete(sessionId);
+    this.snapshots.delete(sessionId);
+    this.hookSections.delete(sessionId);
+  }
+
+  async sync(
+    ctx: Context,
+    turn: EngineTurn,
+    bundle: MaterializedBotBundle,
+    cwd: string,
+  ) {
+    const { sessionId, req, hookResult } = turn;
+    const { client } = ctx.mizar;
+    const prev = this.snapshots.get(sessionId);
+    const tasks: Promise<unknown>[] = [];
+    const set = (id: string, order: number, content: string) => {
+      tasks.push(client.setPromptSection({ id, order, content, sessionId }));
+    };
+    const remove = (id: string) => {
+      tasks.push(client.removePromptSection({ id, sessionId }).catch(() => undefined));
+    };
+    const hostId = ctx.federation?.hostId ?? "local";
+    const profile = botProfile(req.bot, hostId, bundle.tier, cwd, req.extraPromptSection);
+    const profileContent = `${bundle.hookText}\n\n${bundle.skillsIndexText}\n\n${profile}`;
+    if (prev?.profileContent !== profileContent) {
+      set("megrez-role-hook", 20, bundle.hookText);
+      if (bundle.skillsIndexText) set("megrez-tier-skills", 35, bundle.skillsIndexText);
+      set("megrez-bot-profile", 50, profile);
+    }
+
+    if (ctx.megrezMemory && !this.frozenMemory.has(sessionId)) {
+      const memBlock = ctx.megrezMemory.renderFrozenSnapshot(turn.memoryScope);
+      tasks.push(client.setPromptSection({ id: "megrez-memory", order: 80, content: memBlock, sessionId })
+        .then(() => this.frozenMemory.add(sessionId)));
+    }
+
+    const chatCtxContent = req.isGroup
+      ? [
+          "<chat_context>",
+          `Type: group chat (${req.roomName ?? req.roomId ?? req.channelId})`,
+          `Platform: ${req.platform}`,
+          "</chat_context>",
+        ].join("\n")
+      : null;
+    if (prev?.chatCtxContent !== chatCtxContent) {
+      if (chatCtxContent === null) remove("megrez-chat-context");
+      else set("megrez-chat-context", 90, chatCtxContent);
+    }
+    const sections = new Map<string, { content: string; order: number }>();
+    for (const { id, order, content } of [
+      ...ctx.agentPrompts.list("mizar").filter((s) => !s.render),
+      ...await ctx.agentPrompts.render("mizar", sessionId),
+    ]) {
+      if (!content) continue;
+      sections.set(id, { content, order });
+      const previous = prev?.sections.get(id);
+      if (previous?.content !== content || previous.order !== order) set(id, order, content);
+    }
+    for (const id of prev?.sections.keys() ?? []) if (!sections.has(id)) remove(id);
+    const nextIds = new Set<string>();
+    for (const section of hookResult.promptSections) {
+      const id = `megrez-hook-${section.id}`;
+      nextIds.add(id);
+      set(id, section.order, section.content);
+    }
+    for (const id of this.hookSections.get(sessionId) ?? []) {
+      if (!nextIds.has(id)) remove(id);
+    }
+    this.hookSections.set(sessionId, nextIds);
+
+    const { disable, enable, signature } = sessionToolPolicy(ctx, turn);
+    if (prev?.toolPolicySig !== signature) {
+      tasks.push(client.setSessionToolPolicy({
+        sessionId,
+        disable,
+        ...(enable.length ? { enable } : {}),
+      }));
+    }
+    await Promise.all(tasks);
+    this.snapshots.set(sessionId, { profileContent, chatCtxContent, toolPolicySig: signature, sections });
+  }
+}

@@ -1,0 +1,27 @@
+# Single-instance Telegram polling bot (do NOT set deploy.replicas > 1 for the same bot token).
+# No inbound HTTP ports are required; only outbound access to LLM providers & Telegram API.
+
+services:
+  megrez-telegram:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: megrez-telegram
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MEGREZ_HOME: /home/node/.megrez
+      MIZAR_HOME: /home/node/.mizar
+      TELEGRAM_GROUP_POLICY: ${TELEGRAM_GROUP_POLICY:-mention}
+      # TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      # TELEGRAM_ALLOWED_USERS: ${TELEGRAM_ALLOWED_USERS}
+      # TELEGRAM_ALLOWED_CHATS: ${TELEGRAM_ALLOWED_CHATS}
+      # TELEGRAM_PROXY: ${TELEGRAM_PROXY}
+      # MEGREZ_ENABLE_SAMPLE_PLUGIN: ${MEGREZ_ENABLE_SAMPLE_PLUGIN:-false}
+    volumes:
+      # Mizar provider/model config (models.json, settings.json)
+      - ./deploy/mizar:/home/node/.mizar:ro
+      # Megrez runtime config, workspace, JSONL sessions & gateway-state.json
+      - ./deploy/megrez:/home/node/.megrez

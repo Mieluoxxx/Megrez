@@ -1,0 +1,9 @@
+.git
+node_modules
+dist
+.megrez
+*.tsbuildinfo
+.DS_Store
+deploy/mizar
+deploy/megrez
+.env

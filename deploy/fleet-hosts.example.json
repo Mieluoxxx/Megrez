@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "canonicalRepo": "https://github.com/Mieluoxxx/Megrez",
+  "defaultTargets": ["host-a", "worker-1"],
+  "workerPackages": [
+    "packages/core",
+    "packages/channel-telegram",
+    "packages/channel-snowluma",
+    "packages/plugin-fish-tts",
+    "packages/plugin-github",
+    "packages/plugin-obscura",
+    "packages/plugin-persona-state",
+    "packages/plugin-web-research",
+    "packages/plugin-x",
+    "packages/plugins",
+    "apps/cli",
+    "apps/gateway"
+  ],
+  "controlPlanePackages": [
+    "packages/core",
+    "apps/gateway"
+  ],
+  "hosts": {
+    "host-a": {
+      "id": "host-a",
+      "role": "worker",
+      "transport": "local",
+      "runtimeDir": "~/.local/share/megrez",
+      "serviceManager": "launchd",
+      "serviceUnit": "com.megrez.gateway",
+      "checksNsherdrProtocol": true,
+      "preservedPaths": []
+    },
+    "worker-1": {
+      "id": "worker-1",
+      "role": "worker",
+      "transport": "ssh",
+      "sshHost": "worker-1",
+      "runtimeDir": "/home/user/.local/share/megrez",
+      "serviceManager": "systemd-user",
+      "serviceUnit": "megrez.service",
+      "preservedPaths": []
+    },
+    "cp-node": {
+      "id": "cp-node",
+      "role": "control-plane",
+      "transport": "ssh",
+      "sshHost": "cp-node",
+      "runtimeDir": "/opt/megrez",
+      "serviceManager": "systemd-system",
+      "serviceUnit": "megrez-control-plane.service",
+      "preservedPaths": []
+    }
+  }
+}

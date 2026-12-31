@@ -1,0 +1,30 @@
+{
+  "name": "@megrez/plugin-web-research",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only GitHub API, SSRF-safe web fetch, and free Exa/DeepWiki MCP bridge for Megrez bots",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@megrez/core": "workspace:*",
+    "@mozilla/readability": "^0.6.0",
+    "cordis": "^3.18.1",
+    "ipaddr.js": "^2.5.0",
+    "linkedom": "^0.18.15"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}
