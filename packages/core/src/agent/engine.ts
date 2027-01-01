@@ -54,12 +54,13 @@ export interface InboxResult {
 export interface EngineEvents {
   activity(sessionId: string, usage?: TokenUsage): void;
   sealed(sessionId: string, title?: string | null, summary?: string | null): void;
-  wake(key: string, botId?: string): void;
-  sleep(key: string, sessionId: string, canResume: boolean): void;
+  wake(sessionId: string): void;
+  sleep(sessionId: string, canResume: boolean): void;
 }
 
 export interface EngineSubscription {
   busy(sessionId: string): boolean;
+  running(sessionId: string): boolean;
   dispose(): void;
 }
 

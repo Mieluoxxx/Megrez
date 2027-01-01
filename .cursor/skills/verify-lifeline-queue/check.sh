@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -n "${JAVA_BIN:-}" ]]; then
   JAVA="$JAVA_BIN"
@@ -65,9 +65,14 @@ else
   cp "$CFG" "$WORK/run.cfg"
 fi
 
+(
+  cd "$DIR/../../.."
+  awk '{print $2}' "$DIR/coverage.sha256" | diff -u "$DIR/coverage.txt" - &&
+    shasum -a 256 -c "$DIR/coverage.sha256"
+) || { echo 'Covered code changed; review LifelineQueue before claiming a pass.' >&2; exit 2; }
 cd "$WORK"
-exec "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
+"$JAVA" "-Djava.io.tmpdir=$WORK" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
   -metadir "$WORK/meta" \
-  -workers auto \
+  -workers 1 \
   -config run.cfg \
   LifelineQueue.tla

@@ -247,6 +247,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
   private readonly stewardConfig: { enabled: boolean; checkRatio: number };
   get workspaceRoot() { return this.config.workspaceRoot; }
   private readonly activeLifelines = new Set<string>();
+  private readonly nativeLifelines = new Map<string, string>();
   private readonly activeTurnStates = new Map<string, ActiveTurnRuntimeState>();
   private readonly lastErrorByBot = new Map<
     string,
@@ -363,8 +364,16 @@ export class LifelineService extends Service<LifelineServiceConfig> {
     });
 
     for (const engine of Object.values(this.engines)) {
-      if (!engine.available() || !engine.subscribe) continue;
-      this.subscriptions.set(engine, engine.subscribe(this.engineEvents(engine)));
+      const subscribe = engine.subscribe;
+      if (!subscribe) continue;
+      this.ctx.inject([engine.id], (scope) => {
+        const subscription = subscribe(this.engineEvents(engine));
+        this.subscriptions.set(engine, subscription);
+        scope.on("dispose", () => {
+          this.subscriptions.delete(engine);
+          subscription.dispose();
+        });
+      });
     }
 
     this.idleSweepTimer = setInterval(() => {
@@ -396,21 +405,26 @@ export class LifelineService extends Service<LifelineServiceConfig> {
           saveSegmentNote(this.segmentNotesDir, sid, note);
         }
       },
-      wake: (key, botId) => {
-        this.activeLifelines.add(key);
-        if (botId) this.lifelineBotMap.set(key, botId);
+      wake: (sid) => {
+        const key = this.sessionLifelineMap.get(sid);
+        if (!key || this.nativeLifelines.get(key) === sid) return;
+        this.nativeLifelines.set(key, sid);
         const owner = this.resolveBotIdForLifelineKey(key);
         if (owner) this.emitBotStatusChange(owner);
       },
-      sleep: (key, sid, canResume) => {
-        if (canResume) this.resumableSessions.set(key, sid);
-        else this.resumableSessions.delete(key);
-        this.activeLifelines.delete(key);
-        const owner = this.resolveBotIdForLifelineKey(key);
-        if (owner) this.emitBotStatusChange(owner);
-        void this.drainPendingQueue(key);
-      },
+      sleep: (sid, canResume) => this.finishNativeTurn(sid, canResume),
     };
+  }
+
+  private finishNativeTurn(sid: string, canResume: boolean) {
+    const key = this.sessionLifelineMap.get(sid);
+    if (!key || this.nativeLifelines.get(key) !== sid) return;
+    this.nativeLifelines.delete(key);
+    if (canResume) this.resumableSessions.set(key, sid);
+    else this.resumableSessions.delete(key);
+    const owner = this.resolveBotIdForLifelineKey(key);
+    if (owner) this.emitBotStatusChange(owner);
+    void this.drainPendingQueue(key);
   }
 
   protected async stop(): Promise<void> {
@@ -419,8 +433,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
     }
-    for (const subscription of this.subscriptions.values()) subscription.dispose();
-    this.subscriptions.clear();
+    this.nativeLifelines.clear();
     this.chatIndex.close();
     this.store.close();
   }
@@ -472,7 +485,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
       if (now - lastAt < maxIdleMs) continue;
 
       const key = this.sessionLifelineMap.get(sid);
-      if (key && (this.activeLifelines.has(key) || this.getQueueLength(key) > 0)) {
+      if (key && (this.isBusy(key) || this.getQueueLength(key) > 0)) {
         continue;
       }
       const engine = key ? this.engineFor(key) : this.engines.mizar;
@@ -552,7 +565,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
   }
 
   isBusy(lifelineKey: string): boolean {
-    return this.activeLifelines.has(lifelineKey);
+    return this.activeLifelines.has(lifelineKey) || this.nativeLifelines.has(lifelineKey);
   }
 
   resolveBotIdForLifelineKey(lifelineKey: string): string | null {
@@ -594,7 +607,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
         startedAt: state.startedAt,
       });
     }
-    for (const key of this.activeLifelines) {
+    for (const key of new Set([...this.activeLifelines, ...this.nativeLifelines.keys()])) {
       if (seen.has(key)) continue;
       if (this.resolveBotIdForLifelineKey(key) !== botId) continue;
       out.push({
@@ -611,7 +624,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
   getSessionSubstate(lifelineKey: string): BotExecutionSubstate | null {
     const state = this.activeTurnStates.get(lifelineKey);
     if (state) return state.substate;
-    return this.activeLifelines.has(lifelineKey) ? "think" : null;
+    return this.isBusy(lifelineKey) ? "think" : null;
   }
 
   getBotQueuedCount(botId: string): number {
@@ -933,7 +946,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
   ): Promise<{ sessionId: string; partNumber: number }> {
     const acquiredLock = !opts._alreadyLocked;
     if (acquiredLock) {
-      if (this.activeLifelines.has(lifelineKey)) {
+      if (this.isBusy(lifelineKey)) {
         throw new Error(`Lifeline "${lifelineKey}" is currently busy.`);
       }
       this.activeLifelines.add(lifelineKey);
@@ -1079,7 +1092,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
   async sendTurn(req: LifelineTurnRequest): Promise<LifelineTurnResult> {
     this.touchBotActivity(req.bot.id);
     this.lifelineBotMap.set(req.lifelineKey, req.bot.id);
-    if (this.activeLifelines.has(req.lifelineKey) || this.getQueueLength(req.lifelineKey)) {
+    if (this.isBusy(req.lifelineKey) || this.getQueueLength(req.lifelineKey)) {
       return this.enqueueTurn(req).result;
     }
     return this.executeTurn(req);
@@ -1246,8 +1259,11 @@ export class LifelineService extends Service<LifelineServiceConfig> {
     const { lifelineKey, input, platform } = req;
     const state = this.getLifeline(lifelineKey);
     if (!state) return { accepted: false };
-    const { inbox } = this.engines[req.bot.engine ?? "mizar"];
-    if (inbox) return inbox.followup(state.activeSessionId, input, platform);
+    const engine = this.engines[req.bot.engine ?? "mizar"];
+    if (engine.inbox) {
+      this.trackSession(state, engine);
+      return engine.inbox.followup(state.activeSessionId, input, platform);
+    }
     if (!this.isBusy(lifelineKey)) return { accepted: false };
     return { accepted: true, messageId: this.enqueueTurn(req).id };
   }
@@ -1265,7 +1281,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
   async resumeTurn(
     req: Omit<LifelineTurnRequest, "input">,
   ): Promise<LifelineTurnResult> {
-    if (this.activeLifelines.has(req.lifelineKey)) {
+    if (this.isBusy(req.lifelineKey)) {
       return {
         lifelineKey: req.lifelineKey,
         partNumber: this.getLifeline(req.lifelineKey)?.activePartNumber ?? 1,
@@ -1317,9 +1333,13 @@ export class LifelineService extends Service<LifelineServiceConfig> {
       }
       if (clearedQueue > 0) this.emitQueueChange(lifelineKey);
     }
-    const cancelled = state
-      ? await this.engineFor(lifelineKey).cancel(state.activeSessionId).catch(() => false)
-      : false;
+    if (!state) return { cancelled: false, clearedQueue };
+    const engine = this.engineFor(lifelineKey);
+    const sid = state.activeSessionId;
+    const cancelled = await engine.cancel(sid).catch(() => false);
+    if (cancelled && !this.subscriptions.get(engine)?.running(sid)) {
+      this.finishNativeTurn(sid, false);
+    }
     return { cancelled, clearedQueue };
   }
 
@@ -1327,7 +1347,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
     lifelineKey: string,
     focus?: string,
   ): Promise<string> {
-    if (this.activeLifelines.has(lifelineKey)) {
+    if (this.isBusy(lifelineKey)) {
       return "Bot is currently busy. Wait for it to finish or send /stop first.";
     }
     const state = this.getLifeline(lifelineKey);
@@ -1606,7 +1626,9 @@ export class LifelineService extends Service<LifelineServiceConfig> {
           return result;
         }
       } finally {
-        this.ctx.sessionContext.clear(bot.engine ?? "mizar", sessionId);
+        if (!this.subscriptions.get(engine)?.running(sessionId)) {
+          this.ctx.sessionContext.clear(engine.id, sessionId);
+        }
       }
       if (outcome.kind === "overflow") {
         sinkAborted = true;
@@ -1663,7 +1685,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
       model: native ? opts.model : this.config.defaultModel,
     });
     if (!engine.shouldSwitch || !this.stewardConfig.enabled) return;
-    if (this.activeLifelines.has(lifelineKey)) return;
+    if (this.isBusy(lifelineKey)) return;
 
     const pressure = await this.getContextPressure(lifelineKey, opts);
     const switchCheckRatio =
@@ -1680,7 +1702,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
       model: opts.model,
     });
 
-    if (this.activeLifelines.has(lifelineKey) || this.getLifeline(lifelineKey)?.activeSessionId !== state.activeSessionId) return;
+    if (this.isBusy(lifelineKey) || this.getLifeline(lifelineKey)?.activeSessionId !== state.activeSessionId) return;
     if (shouldSwitch) {
       await this.startNewPart(lifelineKey, {
         bot,
@@ -1700,7 +1722,7 @@ export class LifelineService extends Service<LifelineServiceConfig> {
     if (this.drainingLifelines.has(lifelineKey)) return;
     this.drainingLifelines.add(lifelineKey);
     try {
-      while (!this.activeLifelines.has(lifelineKey)) {
+      while (!this.stopping && !this.isBusy(lifelineKey)) {
         const queue = this.pendingQueues.get(lifelineKey);
         if (!queue || queue.length === 0) {
           this.pendingQueues.delete(lifelineKey);
