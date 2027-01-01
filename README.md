@@ -76,6 +76,12 @@ pnpm gateway
 
 配置采用 `~/.megrez/megrez.yml`，支持 `${{ env.VAR }}` 环境变量插值；在终端对话中可用 `/new-part`、`/steer`、`/stop`、`/model`、`/status` 等指令实时控制。
 
+## Bot 身份
+
+每个 Bot 的职责、行为约定与表达风格只从所属主机的 `~/.megrez/bots/<id>/SOUL.md` 读取。NSHerdr 的身份编辑器和管理工具 `create_bot`、`update_bot` 的 `instructions` 写入同一份正文。文件缺失或为空时没有自定义正文，不再读取配置中的 `identity` 和 `personality`。只在旧配置中定义过身份的 Bot 需要先确认并补齐文件。
+
+外部编辑在下一轮对话生效，不打断正在执行的任务。Mizar 使用会话级身份段，Agy 使用受控 Custom Agent 和 ACP 系统提示追加，身份变化后重新加载原会话。Agy 需要支持 `_meta.antigravity.systemPrompt.append`（已验证 1.6.7）。两端默认不把个人或项目 `AGENTS.md` 自动注入主会话；这不限制工具主动读文件，也不会移除旧对话中的内容。
+
 ## 内置能力
 
 | 模块 | 说明 |

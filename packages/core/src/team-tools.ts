@@ -5,6 +5,7 @@ import type { Context } from "cordis";
 import type { BotDetailedStatus } from "./bot-status.js";
 import type { BotCapabilityProfile, MegrezBotConfig } from "./config.js";
 import type { CoordinationStore, DelegatedWorkRecord } from "./coordination.js";
+import { writeSoul } from "./identity/soul.js";
 import { wrapSystemReminder } from "./delegation.js";
 import { formatProviderModel, normalizeProviderModel } from "./team.js";
 
@@ -133,7 +134,6 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
       name: string;
       role: string;
       instructions: string;
-      personality?: string;
       profile?: string;
       model?: string;
       provider?: string;
@@ -153,8 +153,7 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
           properties: {
             name: { type: "string" },
             role: { type: "string" },
-            instructions: { type: "string" },
-            personality: { type: "string" },
+            instructions: { type: "string", description: "Complete SOUL.md, including duties, behavior and voice." },
             profile: {
               type: "string",
               enum: ["channel-assistant", "qq-assistant", "developer", "custom"],
@@ -194,7 +193,6 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
             const creator = host.bots.get(actorId);
             const cwd = host.validateWorkspaceCwd(args.cwd);
             const id = host.slugifyBotId(name);
-            const personality = optionalTrimmed(args.personality);
             const profile = parseBotProfile(args.profile);
             const { provider, model } = normalizeProviderModel(
               optionalTrimmed(args.provider) ?? creator?.provider,
@@ -206,13 +204,12 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
               name,
               role,
               ...(profile ? { profile } : {}),
-              identity: instructions,
-              ...(personality ? { personality } : {}),
               provider,
               model,
               ...(cwd ? { cwd } : {}),
               restrictToWorkspace: true,
             };
+            writeSoul(id, instructions);
             host.bots.set(id, created);
             host.coordination.upsertPersistedBot(
               id,
@@ -237,7 +234,6 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
       name?: string;
       role?: string;
       instructions?: string;
-      personality?: string;
       profile?: string;
       model?: string;
       provider?: string;
@@ -258,8 +254,7 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
             target: { type: "string" },
             name: { type: "string" },
             role: { type: "string" },
-            instructions: { type: "string" },
-            personality: { type: "string" },
+            instructions: { type: "string", description: "Complete SOUL.md, including duties, behavior and voice." },
             profile: {
               type: "string",
               enum: ["main", "channel-assistant", "qq-assistant", "developer", "custom"],
@@ -305,8 +300,6 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
                 : target.cwd;
             const nextName = optionalTrimmed(args.name);
             const nextRole = optionalTrimmed(args.role);
-            const nextInstructions = optionalTrimmed(args.instructions);
-            const nextPersonality = optionalTrimmed(args.personality);
             const nextProfile = parseBotProfile(args.profile);
             const { provider: nextProvider, model: nextModel } =
               normalizeProviderModel(
@@ -319,12 +312,11 @@ export async function registerTeamTools(host: TeamToolsHost): Promise<void> {
               ...(nextName ? { name: nextName } : {}),
               ...(nextRole ? { role: nextRole.slice(0, 24) } : {}),
               ...(nextProfile ? { profile: nextProfile } : {}),
-              ...(nextInstructions ? { identity: nextInstructions } : {}),
-              ...(nextPersonality ? { personality: nextPersonality } : {}),
               provider: nextProvider,
               model: nextModel,
               ...(nextCwd ? { cwd: nextCwd } : {}),
             };
+            if (args.instructions !== undefined) writeSoul(updated.id, args.instructions);
             host.bots.set(updated.id, updated);
             host.coordination.upsertPersistedBot(
               updated.id,

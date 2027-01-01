@@ -115,8 +115,6 @@ export async function createMegrezApp(
     steward: config.steward,
     isolated,
     mock: Boolean(opts.mock),
-    identity: config.identity,
-    personality: config.personality,
     defaultProvider: config.provider,
     defaultModel: config.model,
     onUnexpectedExit: opts.onUnexpectedExit,
@@ -156,8 +154,6 @@ export async function createMegrezApp(
     mainBotIds: config.mainBotIds,
     defaultBotId: config.defaultBotId,
     rooms: config.rooms,
-    defaultIdentity: config.identity,
-    defaultPersonality: config.personality,
     coordinationFile:
       sessionsDir === "none" ? false : config.coordinationFile,
     workspaceRoot: workspace,

@@ -12,7 +12,7 @@ import {
 import type { Context } from "cordis";
 
 import { Logger, Service } from "./runtime.js";
-import { DEFAULT_MEGREZ_IDENTITY, type MegrezStewardConfig } from "./config.js";
+import type { MegrezStewardConfig } from "./config.js";
 import { McpConfigManager } from "./mcp.js";
 
 const logger = new Logger("megrez:mizar");
@@ -74,7 +74,7 @@ export interface MizarCodemodeConfig {
   timeoutMs?: number;
 }
 
-export interface MizarServiceConfig extends MizarClientOptions {
+export interface MizarServiceConfig extends Omit<MizarClientOptions, "identity" | "identityFile" | "personality"> {
   steward?: MegrezStewardConfig;
   defaultProvider?: string;
   defaultModel?: string;
@@ -116,17 +116,7 @@ export class MizarService extends Service<MizarServiceConfig> {
     this.codemodeOnly = config.codemodeOnly !== false;
 
     const { defaultProvider: _dp, defaultModel: _dm, codemodeOnly: _cm, steward: _steward, ...clientOpts } = config;
-    const effectiveIdentity =
-      clientOpts.identity !== undefined
-        ? clientOpts.identity
-        : clientOpts.identityFile !== undefined
-          ? undefined
-          : DEFAULT_MEGREZ_IDENTITY;
-
-    this.client = new MizarClient({
-      ...clientOpts,
-      ...(effectiveIdentity !== undefined ? { identity: effectiveIdentity } : {}),
-    });
+    this.client = new MizarClient({ ...clientOpts, identity: "" });
     this.mcp = new McpConfigManager(this.client, {
       workspace: config.workspace,
       isolated: config.isolated,
@@ -152,6 +142,7 @@ export class MizarService extends Service<MizarServiceConfig> {
     const reporter = this.ctx.health?.claim("mizar", this.ctx);
     try {
       const ready = await this.client.start();
+      await this.client.setPromptSection({ id: "agent_instructions", order: 80, content: "" });
       this.started = true;
       // Swallow asynchronous EPIPE / destroyed-stream errors on the bridge child stdin pipe
       const procStdin = (

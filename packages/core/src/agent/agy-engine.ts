@@ -25,8 +25,13 @@ export function agyEngine(ctx: Context): AgentEngine {
     }),
     async open(setup, { existing, handoff }) {
       const { bot, cwd, discovery, userId, roomId, isGroup } = setup;
-      if (existing && ctx.agy.isSessionLoaded(existing)) return existing;
       const bundle = setup.bundle();
+      const tools = ctx.agentTools.visible(discovery).map((tool) => tool.name);
+      const profile = [
+        botProfile(bot, ctx.federation?.hostId ?? "local", bundle.tier, cwd, setup.extraPromptSection),
+        tools.length ? "MCP server megrez: " + tools.join(", ") : "",
+      ].filter(Boolean).join("\n\n");
+      if (existing && ctx.agy.isSessionLoaded(existing, profile)) return existing;
       const snapshot = ctx.megrezMemory?.prepareFrozenSnapshot({
         botId: bot.id, isGroup, userId: !isGroup && !bot.private ? userId : undefined,
         roomId: isGroup ? roomId : undefined,
@@ -35,10 +40,10 @@ export function agyEngine(ctx: Context): AgentEngine {
         ...ctx.agentPrompts.list("agy").map((section) => section.content),
         bundle.hookText,
         bundle.skillsIndexText,
-        botProfile(bot, ctx.federation?.hostId ?? "local", bundle.tier, cwd, setup.extraPromptSection),
+        profile,
         snapshot?.content,
       ].filter(Boolean).join("\n\n");
-      const options = { cwd, systemPrompt, discovery, handoff: handoff?.() };
+      const options = { cwd, profile, systemPrompt, discovery, handoff: handoff?.() };
       let sid = existing;
       if (sid) await ctx.agy.ensureSessionLoaded({ ...options, sessionId: sid });
       else sid = (await ctx.agy.createSession(options)).sessionId;

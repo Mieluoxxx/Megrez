@@ -95,9 +95,6 @@ export interface MegrezSessionExtensions {
   >;
 }
 
-export const DEFAULT_MEGREZ_IDENTITY =
-  "You are Megrez, a responsive, thoughtful AI companion and assistant. Respond in the same language as the user unless asked otherwise.";
-
 export type MegrezBotEngine = "mizar" | "agy";
 
 export interface MegrezBotConfig {
@@ -113,8 +110,6 @@ export interface MegrezBotConfig {
   profile?: BotCapabilityProfile;
   private?: boolean;
   aliases?: string[];
-  identity?: string;
-  personality?: string;
   provider?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
@@ -279,8 +274,6 @@ export interface MegrezConfig {
   provider?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
-  identity?: string;
-  personality?: string;
   sessionsDir?: string;
   lifelineDbFile?: string;
   memoryDir?: string;

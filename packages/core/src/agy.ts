@@ -8,6 +8,7 @@ import path from "node:path";
 import type { HistoryMessage, ImageAttachment } from "@mizar/sdk";
 import type { Context } from "cordis";
 
+import { AGY_RUNTIME, prepareAgyWorkspace } from "./identity/agy.js";
 import { expandHomePath } from "./config.js";
 import { Logger, Service } from "./runtime.js";
 import type { TurnSink } from "./turn-sink.js";
@@ -72,13 +73,20 @@ interface AgentCapabilities {
   loadSession?: boolean;
   mcpCapabilities?: { http?: boolean };
   promptCapabilities?: { image?: boolean };
-  sessionCapabilities?: { systemPrompt?: object };
+  _meta?: { antigravity?: { systemPrompt?: { append?: boolean } } };
+}
+
+interface AgySessionSetup {
+  systemPrompt?: string;
+  profile?: string;
+  discovery?: ActiveSessionMeta;
 }
 
 interface AgySessionRecord {
   catalog?: ReturnType<typeof parseConfigOptions>;
   commands?: Set<string>;
-  initialContext?: string;
+  setup?: AgySessionSetup;
+  handoff?: string;
   sessionId: string;
   cwd: string;
   messages: HistoryMessage[];
@@ -285,7 +293,7 @@ export interface AgyRunTurnResult {
  * ACP session updates into Megrez's TurnSink and structured HistoryMessage log.
  */
 export class AgyService extends Service<AgyServiceConfig> {
-  static readonly inject = { optional: ["health"] };
+  static readonly inject = { optional: ["health", "mizar"] };
 
   private proc: ChildProcess | null = null;
   private startPromise: Promise<void> | null = null;
@@ -454,8 +462,9 @@ export class AgyService extends Service<AgyServiceConfig> {
     return Boolean(sessionId && this.activeTurns.has(sessionId));
   }
 
-  isSessionLoaded(sessionId?: string | null): boolean {
-    return Boolean(sessionId && this.sessions.get(sessionId)?.loaded);
+  isSessionLoaded(sessionId: string, profile: string): boolean {
+    const rec = this.sessions.get(sessionId);
+    return Boolean(rec?.loaded && rec.setup?.profile === profile);
   }
 
   getContextPressure(sessionId?: string | null): { estimatedTokens: number; contextWindow: number } {
@@ -581,13 +590,14 @@ export class AgyService extends Service<AgyServiceConfig> {
   private async setupSession(
     method: "session/new" | "session/load",
     params: { cwd: string; sessionId?: string },
-    prompt?: string,
-    discovery?: ActiveSessionMeta,
+    setup: AgySessionSetup,
     handoff?: string,
   ) {
-    const systemPrompt = prompt && this.capabilities?.sessionCapabilities?.systemPrompt
-      ? { mode: "append", content: [{ type: "text", text: prompt }] }
-      : undefined;
+    const { systemPrompt, discovery } = setup;
+    if (systemPrompt && !this.capabilities?._meta?.antigravity?.systemPrompt?.append) {
+      throw new Error("Antigravity ACP does not support system prompt append; cannot apply the Bot identity");
+    }
+    const _meta = systemPrompt ? { antigravity: { systemPrompt: { append: systemPrompt } } } : undefined;
     const auth = "Bearer " + crypto.randomBytes(32).toString("hex");
     const binding: McpBinding = { id: crypto.randomUUID(), discovery };
     this.mcpSessionBindings.set(auth, binding);
@@ -601,13 +611,16 @@ export class AgyService extends Service<AgyServiceConfig> {
       ],
     }] : [];
     try {
-      const reply = await this.acpRequest(method, { ...params, mcpServers, systemPrompt }, 30_000) as { sessionId?: string } | null;
+      const reply = await this.acpRequest(method, { ...params, mcpServers, _meta }, 30_000) as { sessionId?: string } | null;
       const sessionId = params.sessionId ?? reply?.sessionId;
       if (!sessionId) throw new Error("agy acp session/new returned no sessionId");
       binding.sessionId = sessionId;
       const rec = this.ensureSessionRecord(sessionId, params.cwd);
-      rec.initialContext = [systemPrompt ? undefined : prompt, rec.messages.length ? undefined : handoff]
-        .filter(Boolean).join("\n\n");
+      for (const [key, previous] of this.mcpSessionBindings) {
+        if (previous !== binding && previous.sessionId === sessionId) this.mcpSessionBindings.delete(key);
+      }
+      rec.setup = setup;
+      rec.handoff = rec.messages.length ? undefined : handoff;
       this.updateCatalogFromReply(rec, reply);
       return sessionId;
     } finally {
@@ -630,14 +643,13 @@ export class AgyService extends Service<AgyServiceConfig> {
 
   private async spawnAcp(): Promise<void> {
     await this.ensureMcpServer();
-    const cwd = path.resolve(expandHomePath(this.config.workspace));
-    if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
+    const cwd = prepareAgyWorkspace();
 
     const bin = this.config.binaryPath || process.env.AGY_BIN || "agy";
     this.stderrBuf = "";
     this.stdoutBuf = "";
 
-    const proc = spawn(bin, ["acp"], {
+    const proc = spawn(bin, ["acp", "--agent", AGY_RUNTIME], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: cleanAgyEnv(process.env),
@@ -1105,30 +1117,30 @@ export class AgyService extends Service<AgyServiceConfig> {
     }
   }
 
-  async createSession(opts: { cwd: string; systemPrompt?: string; discovery?: ActiveSessionMeta; handoff?: string }): Promise<{ sessionId: string }> {
+  async createSession(opts: AgySessionSetup & { cwd: string; handoff?: string }): Promise<{ sessionId: string }> {
     await this.ensureStarted();
     const cwd = path.resolve(expandHomePath(opts.cwd));
     if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
-    const sid = await this.setupSession("session/new", { cwd }, opts.systemPrompt?.trim(), opts.discovery, opts.handoff);
+    const { systemPrompt, profile, discovery } = opts;
+    const sid = await this.setupSession("session/new", { cwd }, { systemPrompt, profile, discovery }, opts.handoff);
     const rec = this.ensureSessionRecord(sid, cwd);
     rec.loaded = true;
     return { sessionId: sid };
   }
 
-  async ensureSessionLoaded(opts: {
-    sessionId: string;
-    cwd: string;
-    systemPrompt?: string;
-    discovery?: ActiveSessionMeta;
-    handoff?: string;
-  }): Promise<void> {
+  async ensureSessionLoaded(opts: AgySessionSetup & { sessionId: string; cwd: string; handoff?: string }): Promise<void> {
     await this.ensureStarted();
     const cwd = path.resolve(expandHomePath(opts.cwd));
     const rec = this.ensureSessionRecord(opts.sessionId, cwd);
-    if (rec.loaded) return;
-    if (rec.loadPromise) return rec.loadPromise;
+    while (rec.loadPromise) await rec.loadPromise;
+    if (rec.loaded && (!opts.systemPrompt || opts.systemPrompt === rec.setup?.systemPrompt)) return;
+    if (this.isSessionActive(opts.sessionId)) throw new Error("Cannot reload an active Antigravity session");
+    const setup = opts.systemPrompt
+      ? { systemPrompt: opts.systemPrompt, profile: opts.profile, discovery: opts.discovery }
+      : rec.setup ?? {};
 
     if (this.capabilities && !this.capabilities.loadSession) throw new Error("Antigravity does not support session/load");
+    rec.loaded = false;
     rec.catalog = undefined;
     rec.commands = undefined;
     rec.messages = [];
@@ -1139,7 +1151,7 @@ export class AgyService extends Service<AgyServiceConfig> {
 
     const task = (async () => {
       try {
-        await this.setupSession("session/load", { sessionId: opts.sessionId, cwd }, opts.systemPrompt?.trim(), opts.discovery, opts.handoff);
+        await this.setupSession("session/load", { sessionId: opts.sessionId, cwd }, setup, opts.handoff ?? rec.handoff);
         rec.loaded = true;
       } finally {
         rec.loading = false;
@@ -1215,7 +1227,7 @@ export class AgyService extends Service<AgyServiceConfig> {
   async compactSession(sessionId: string, cwd: string) {
     const rec = this.sessions.get(sessionId);
     if (!rec?.loaded || !rec.commands?.has("compact")) return "Antigravity has not advertised /compact for this session.";
-    if (rec.initialContext) return "Send a message before compacting this Antigravity session.";
+    if (rec.handoff) return "Send a message before compacting this Antigravity session.";
     const result = await this.runTurn({ sessionId, cwd, input: "/compact" });
     if (result.error) throw new Error(result.error);
     return result.text || "Antigravity /compact: " + result.reason;
@@ -1256,7 +1268,7 @@ export class AgyService extends Service<AgyServiceConfig> {
     }
     if (opts.model || opts.reasoningEffort) await this.configureSession(rec, opts.model, opts.reasoningEffort);
     if (this.activeTurns.has(opts.sessionId)) throw new Error("Antigravity session is already busy");
-    const notices = [rec.initialContext, opts.notices].filter(Boolean).join("\n\n");
+    const notices = [rec.handoff, opts.notices].filter(Boolean).join("\n\n");
     const fullText = trimAgyPromptToBudget(notices, opts.input);
     const blocks = promptBlocks(fullText, opts.images);
 
@@ -1303,7 +1315,7 @@ export class AgyService extends Service<AgyServiceConfig> {
       sessionId: opts.sessionId,
       turn: 1,
       step: 1,
-      systemPromptChars: 0,
+      systemPromptChars: rec.setup?.systemPrompt?.length ?? 0,
       toolsCount: 0,
       tsMs: Date.now(),
     });
@@ -1321,7 +1333,7 @@ export class AgyService extends Service<AgyServiceConfig> {
         if (update) res = update;
       }
       if (!res && initialError) throw initialError;
-      rec.initialContext = undefined;
+      rec.handoff = undefined;
       if (res?.usage && typeof res.usage === "object") {
         this.recordUsage(opts.sessionId, turnCtx, res.usage);
       }

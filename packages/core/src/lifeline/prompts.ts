@@ -1,6 +1,7 @@
 import type { Context } from "cordis";
 import type { MaterializedBotBundle } from "../bot-bundle.js";
 import type { MegrezBotConfig } from "../config.js";
+import { readSoul } from "../identity/soul.js";
 import type { EngineTurn } from "./turn.js";
 import { sessionToolPolicy } from "./tool-policy.js";
 
@@ -15,10 +16,8 @@ export function botProfile(
     "<bot_profile>",
     `Name: ${bot.name} (address=${bot.id}@${hostId}, tier=${tier}, engine=${bot.engine ?? "mizar"}, cwd=${cwd}${bot.role ? `, role=${bot.role}` : ""})`,
   ];
-  if (bot.identity) profileLines.push("", bot.identity);
-  if (bot.personality) {
-    profileLines.push("", `Style / Personality: ${bot.personality}`);
-  }
+  const soul = readSoul(bot.id);
+  if (soul) profileLines.push("", soul);
   if (extraPromptSection) {
     profileLines.push("", extraPromptSection);
   }
@@ -27,6 +26,7 @@ export function botProfile(
 }
 
 export class SessionPrompts {
+  private bridge?: Context["mizar"]["client"]["ready"];
   private readonly frozenMemory = new Set<string>();
   private readonly hookSections = new Map<string, Set<string>>();
   private readonly snapshots = new Map<string, {
@@ -54,6 +54,12 @@ export class SessionPrompts {
   ) {
     const { sessionId, req, hookResult } = turn;
     const { client } = ctx.mizar;
+    if (this.bridge !== client.ready) {
+      this.bridge = client.ready;
+      this.snapshots.clear();
+      this.hookSections.clear();
+      this.frozenMemory.clear();
+    }
     const prev = this.snapshots.get(sessionId);
     const tasks: Promise<unknown>[] = [];
     const set = (id: string, order: number, content: string) => {
@@ -68,7 +74,7 @@ export class SessionPrompts {
     if (prev?.profileContent !== profileContent) {
       set("megrez-role-hook", 20, bundle.hookText);
       if (bundle.skillsIndexText) set("megrez-tier-skills", 35, bundle.skillsIndexText);
-      set("megrez-bot-profile", 50, profile);
+      set("identity", 0, profile);
     }
 
     if (ctx.megrezMemory && !this.frozenMemory.has(sessionId)) {

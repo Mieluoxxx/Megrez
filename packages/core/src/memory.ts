@@ -4,12 +4,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { atomicWriteUtf8 } from "./storage/atomic-text.js";
 
 export type MemoryScope = "user" | "bot" | "room" | "team";
 
@@ -234,22 +233,6 @@ function ensureTopicLinkInMain(lines: string[], topic: string): string[] {
   while (at > idx + 1 && next[at - 1]!.trim() === "") at -= 1;
   next.splice(at, 0, `- [[${topic}]]`);
   return next;
-}
-
-function atomicWriteUtf8(filePath: string, content: string): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmp, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      // Ignore cleanup failures.
-    }
-    throw err;
-  }
 }
 
 export class MemoryStore {

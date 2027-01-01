@@ -1,11 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Context } from "cordis";
-import { expandHomePath, resolveMegrezHome, type MegrezBotConfig } from "../config.js";
-
-function botDirectory(id: string) {
-  return path.join(resolveMegrezHome(), "bots", id);
-}
+import { expandHomePath, type MegrezBotConfig } from "../config.js";
+import { botDirectory, readSoul, soulPath, writeSoul } from "../identity/soul.js";
 
 function describeBot(ctx: Context, bot: MegrezBotConfig, method: "bot.profile" | "bot.inspect") {
   const hostId = ctx.federation?.hostId ?? "local";
@@ -31,7 +28,7 @@ function describeBot(ctx: Context, bot: MegrezBotConfig, method: "bot.profile" |
       workspace: cwd,
       default_workspace: defaultWs,
       is_custom_workspace: cwd !== defaultWs && cwd !== ctx.lifeline.workspaceRoot,
-      identity_path: path.join(defaultWs, "SOUL.md"),
+      identity_path: soulPath(bot.id),
       skills: bundle.skills.map((s) => s.name),
     };
   }
@@ -93,28 +90,22 @@ export async function dispatchBotRpc(
     }
 
     case "bot.identity.read": {
-      const soulPath = path.join(botDirectory(bot.id), "SOUL.md");
-      const content = existsSync(soulPath)
-        ? readFileSync(soulPath, "utf8")
-        : [bot.identity ?? "", bot.personality ?? ""].filter(Boolean).join("\n\n");
-      return { path: soulPath, content, machine: ctx.federation?.hostId ?? "local" };
+      const content = readSoul(bot.id);
+      return { path: soulPath(bot.id), content: content ?? "", exists: content !== null, machine: ctx.federation?.hostId ?? "local" };
     }
 
     case "bot.identity.write": {
-      const content = String(params.content ?? "");
-      const soulPath = path.join(botDirectory(bot.id), "SOUL.md");
-      mkdirSync(path.dirname(soulPath), { recursive: true });
-      writeFileSync(soulPath, content, "utf8");
-      const updated: MegrezBotConfig = { ...bot, identity: content };
-      ctx.team?.upsertBotDirect(updated);
-      emit("bot.identity_updated", { id: bot.id, path: soulPath });
-      return { ok: true, path: soulPath };
+      if (typeof params.content !== "string") throw new Error("Identity content is required");
+      writeSoul(bot.id, params.content);
+      const file = soulPath(bot.id);
+      emit("bot.identity_updated", { id: bot.id, path: file });
+      return { ok: true, path: file };
     }
 
     case "bot.create": {
       const id = String(params.id ?? "").trim();
       const name = String(params.name ?? id).trim();
-      if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) throw new Error("Invalid bot id");
+      if (id === "." || id === ".." || !/^[a-zA-Z0-9._-]+$/.test(id)) throw new Error("Invalid bot id");
       const rawEngine = typeof params.engine === "string" ? params.engine.trim().toLowerCase() : "mizar";
       const engine = rawEngine === "agy" ? "agy" : "mizar";
       const rawCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : "";
@@ -130,6 +121,7 @@ export async function dispatchBotRpc(
         ...(typeof params.provider === "string" && params.provider ? { provider: params.provider } : {}),
         ...(typeof params.model === "string" && params.model ? { model: params.model } : {}),
       };
+      if (readSoul(id) === null) writeSoul(id, "");
       const saved = ctx.team?.upsertBotDirect(created) ?? created;
       ctx.lifeline.syncBotBundle(saved);
       void ctx.federation?.advertiseLocalHost().catch(() => undefined);

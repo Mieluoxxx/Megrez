@@ -26,7 +26,6 @@ import {
 import { CoordinationStore, type DelegatedWorkRecord } from "./coordination.js";
 import { wrapSystemReminder } from "./delegation.js";
 import { registerTeamTools } from "./team-tools.js";
-import { DEFAULT_MEGREZ_IDENTITY } from "./config.js";
 
 export const TEAM_ADMIN_TOOLS = ["create_bot", "update_bot", "stop_bot"] as const;
 
@@ -103,13 +102,15 @@ const MAIN_BOT_RULES = [
   "- Only the human user may delete Bots, change Main Bot status, or access Private Bots.",
 ].join("\n");
 
+function botMetadata({ identity, personality, ...bot }: MegrezBotConfig & { identity?: unknown; personality?: unknown }): MegrezBotConfig {
+  return bot;
+}
+
 export interface TeamServiceConfig {
   bots?: MegrezBotConfig[];
   mainBotIds?: string[];
   defaultBotId?: string;
   rooms?: MegrezRoomConfig[];
-  defaultIdentity?: string;
-  defaultPersonality?: string;
   coordinationFile?: string | false;
   workspaceRoot: string;
 }
@@ -160,13 +161,13 @@ export class TeamService extends Service<TeamServiceConfig> {
 
     const configuredBots = config.bots ?? [];
     for (const b of configuredBots) {
-      this.bots.set(b.id, b);
+      this.bots.set(b.id, botMetadata(b));
     }
     // Hydrate dynamically created/updated Bots persisted in SQLite
     for (const persisted of this.coordination.listPersistedBots<MegrezBotConfig>()) {
       if (!persisted?.id) continue;
       const base = this.bots.get(persisted.id);
-      const merged = base ? { ...base, ...persisted } : persisted;
+      const merged = botMetadata({ ...base, ...persisted });
       const norm = normalizeProviderModel(merged.provider, merged.model);
       const changed = norm.provider !== merged.provider || norm.model !== merged.model;
       const clean: MegrezBotConfig = {
@@ -187,10 +188,6 @@ export class TeamService extends Service<TeamServiceConfig> {
         id: "chief",
         name: "Chief",
         role: "Chief of Staff",
-        identity: config.defaultIdentity ?? DEFAULT_MEGREZ_IDENTITY,
-        ...(config.defaultPersonality
-          ? { personality: config.defaultPersonality }
-          : {}),
       });
     }
 
