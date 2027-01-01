@@ -423,19 +423,21 @@ test("in-process MCP server resolves per-session sessionId under concurrency and
   const cwd = process.cwd();
   const invoked = [];
   const ctx = new Context();
-  ctx.provide("mizar");
-  ctx.set("mizar", {
-    listRegisteredToolDefs: () => [],
-    async invokeRegisteredTool(req) {
-      invoked.push({ name: req.name, sessionId: req.sessionId });
-      return { text: `sid=${req.sessionId ?? "null"}`, isError: false };
+  await ctx.agentTools.registerTool({
+    name: "recall",
+    description: "Return the bound session",
+    parameters: { type: "object", properties: {} },
+    execute(_args, { sessionId }) {
+      invoked.push({ name: "recall", sessionId });
+      return `sid=${sessionId}`;
     },
-  });
+  }, ctx);
 
   const agy = new AgyService(ctx, { workspace: cwd, idleTimeoutMs: 0 });
   await agy.ensureMcpServer();
   agy.ensureStarted = async () => {};
 
+  const bothPrompting = createDeferred();
   const capturedServers = new Map();
   const prompts = new Map();
   let seq = 0;
@@ -452,6 +454,7 @@ test("in-process MCP server resolves per-session sessionId under concurrency and
     if (method === "session/prompt") {
       const d = createDeferred();
       prompts.set(params.sessionId, d);
+      if (prompts.size === 2) bothPrompting.resolve();
       return d.promise;
     }
     return {};
@@ -480,29 +483,36 @@ test("in-process MCP server resolves per-session sessionId under concurrency and
     const { sessionId: sidNew } = await agy.createSession({ cwd });
     await agy.ensureSessionLoaded({ sessionId: "loaded-2", cwd });
 
+    for (const sid of [sidNew, "loaded-2"]) {
+      ctx.sessionContext.set("agy", sid, { botId: "chief", isOwner: true, isGroup: false });
+    }
     const cfgNew = capturedServers.get(sidNew);
     const cfgLoaded = capturedServers.get("loaded-2");
     const authOnly = cfgNew.headers.filter((h) => h.name === "Authorization");
 
     const turn1 = agy.runTurn({ sessionId: sidNew, cwd, input: "one" });
     const turn2 = agy.runTurn({ sessionId: "loaded-2", cwd, input: "two" });
-    await sleep(5);
-
-    // Concurrent calls with bound headers resolve to their exact sessions
+    await bothPrompting.promise;
     const rNew = await callMcpTool(cfgNew);
     const rLoaded = await callMcpTool(cfgLoaded);
-    // Unbound call during concurrency fails closed (sessionId = null)
     const rAmbiguous = await callMcpTool(cfgNew, authOnly);
 
     assert.equal(rNew.result.content[0].text, `sid=${sidNew}`);
     assert.equal(rLoaded.result.content[0].text, "sid=loaded-2");
-    assert.equal(rAmbiguous.result.content[0].text, "sid=null");
+    assert.equal(rAmbiguous.result.isError, true);
+    assert.equal(invoked.length, 2);
+    const wrongBinding = cfgLoaded.headers.map((header) =>
+      header.name === "Authorization" ? authOnly[0] : header,
+    );
+    assert.equal((await callMcpTool(cfgNew, wrongBinding)).result.isError, true);
+    assert.equal(invoked.length, 2);
 
     // Once only one session remains active, unbound fallback resolves to the sole active session
     prompts.get("loaded-2").resolve({ stopReason: "end_turn" });
     await turn2;
     const rFallback = await callMcpTool(cfgNew, authOnly);
     assert.equal(rFallback.result.content[0].text, `sid=${sidNew}`);
+    assert.equal((await callMcpTool(cfgLoaded)).result.isError, true);
 
     prompts.get(sidNew).resolve({ stopReason: "end_turn" });
     await turn1;
@@ -510,10 +520,11 @@ test("in-process MCP server resolves per-session sessionId under concurrency and
     assert.deepEqual(invoked, [
       { name: "recall", sessionId: sidNew },
       { name: "recall", sessionId: "loaded-2" },
-      { name: "recall", sessionId: null },
       { name: "recall", sessionId: sidNew },
     ]);
   } finally {
+    for (const d of prompts.values()) d.resolve({ stopReason: "end_turn" });
     await agy.stop();
+    await ctx.stop();
   }
 });
