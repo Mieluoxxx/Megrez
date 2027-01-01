@@ -84,12 +84,13 @@ export async function dispatchRoomSession(
   }
   if (method === "turn.submit") {
     if (!ctx.federation) throw new Error("FederationService not enabled");
+    if (Array.isArray(params.attachments) && params.attachments.length) throw new Error("Room messages support text only");
     const text = String(params.text ?? "").trim();
     await ctx.federation.postToRoom(roomId, { text });
     return { ok: true };
   }
   if (method === "capabilities.list") {
-    return { providers: [], models: [], skills: [], plugins: { plugins: [] }, mcp_statuses: [] };
+    return { providers: [], models: [], skills: [], plugins: { plugins: [] }, mcp_statuses: [], supports: { attachments: false } };
   }
   if (method === "memory.overview") {
     return { own: { resident: [], topics: [] }, global: { resident: [], topics: [] }, proposals: [] };
