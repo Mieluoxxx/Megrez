@@ -5,6 +5,7 @@ import { Cron } from "croner";
 import type { Context } from "cordis";
 
 import { expandHomePath, resolveMegrezHome, type MegrezBotConfig } from "./config.js";
+import { isExplicitOwner } from "./agent-plugin.js";
 import { Logger, Service } from "./runtime.js";
 import {
   ScheduleStore,
@@ -92,9 +93,27 @@ export type ScheduleEventListener = (
   payload: Record<string, unknown>,
 ) => void;
 
+interface ScheduleAttempt {
+  triggerKind: ScheduleRunTriggerKind;
+  slotKey: string;
+  attempt: number;
+}
+
 type RunOutcomeClaim =
   | { kind: "report"; title: string; body: string }
   | { kind: "no_news"; reason: string };
+
+function imTarget(job: Pick<ScheduleRecord, "platform" | "channelId" | "isGroup">) {
+  const channel = job.channelId ?? "";
+  if (job.platform === "qq") {
+    const userId = /^private:([0-9]+)$/.exec(channel)?.[1];
+    return { isGroup: !userId, userId };
+  }
+  if (job.platform === "telegram") {
+    return { isGroup: channel.startsWith("-"), userId: /^[0-9]+$/.test(channel) ? channel : undefined };
+  }
+  return { isGroup: job.isGroup, userId: undefined };
+}
 
 export function checkTimezone(timezone: string): void {
   const tz = timezone.trim();
@@ -268,7 +287,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
   private readonly timed: boolean;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
-  private readonly activeRunIdsByJob = new Map<string, number>();
+  private readonly activeJobs = new Map<string, Promise<unknown>>();
   private readonly runClaims = new Map<number, RunOutcomeClaim>();
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly listeners = new Set<ScheduleEventListener>();
@@ -323,7 +342,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       ...rest,
       hostId: this.getHostId(),
       when: describeScheduleSpec(job),
-      running: this.activeRunIdsByJob.has(job.id),
+      running: this.activeJobs.has(job.id),
     };
   }
 
@@ -368,7 +387,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     logger.info(`ScheduleService ready (tz=${this.defaultTimezone} jobs=${enabled}/${total})`);
   }
 
-  protected stop(): void {
+  protected async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
@@ -376,6 +395,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     }
     for (const t of this.retryTimers.values()) clearTimeout(t);
     this.retryTimers.clear();
+    await Promise.allSettled(this.activeJobs.values());
     this.store.close();
   }
 
@@ -769,8 +789,10 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       handoffAt: null,
       updatedAt: now,
     };
+    if (delivery === "im") draft.isGroup = imTarget(draft).isGroup;
     draft.nextRunAt = computeNextRunAt(draft, now);
 
+    if (this.store.getJob(id)) throw new Error(`Schedule "${id}" already exists`);
     const saved = this.store.upsertJob(draft);
     this.broadcastJobsUpdated("created", saved.id);
     this.rescheduleClock();
@@ -886,6 +908,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       updatedAt: now,
     };
 
+    if (next.delivery === "im") next.isGroup = imTarget(next).isGroup;
     const scheduleChanged =
       next.kind !== existing.kind ||
       next.cron !== existing.cron ||
@@ -899,17 +922,22 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     }
 
     const saved = this.store.upsertJob(next);
+    if (scheduleChanged || !next.enabled || next.bot !== existing.bot || next.prompt !== existing.prompt) {
+      this.cancelRetry(id);
+    }
     this.broadcastJobsUpdated("updated", saved.id);
     this.rescheduleClock();
     return this.toSummaryView(saved);
   }
 
+  private cancelRetry(id: string): void {
+    clearTimeout(this.retryTimers.get(id));
+    this.retryTimers.delete(id);
+  }
+
   deleteJob(id: string): boolean {
-    const rt = this.retryTimers.get(id);
-    if (rt) {
-      clearTimeout(rt);
-      this.retryTimers.delete(id);
-    }
+    if (this.activeJobs.has(id)) throw new Error(`Schedule "${id}" is running`);
+    this.cancelRetry(id);
     const ok = this.store.deleteJob(id);
     if (ok) {
       this.broadcastJobsUpdated("deleted", id);
@@ -944,7 +972,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
 
       // Always advance nextRunAt before launching so a slow run never re-triggers the same slot.
       const followingRunAt = job.once ? null : computeNextRunAt(job, now);
-      if (this.activeRunIdsByJob.has(job.id)) {
+      if (this.activeJobs.has(job.id)) {
         this.store.upsertJob({ ...job, nextRunAt: followingRunAt, updatedAt: now });
         continue;
       }
@@ -1049,9 +1077,10 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     error?: string;
     items: ScheduleSummaryView[];
   }> {
+    if (!this.running) throw new Error("Schedule service stopped");
     const job = this.store.getJob(id);
     if (!job) throw new Error(`Schedule "${id}" not found`);
-    if (this.activeRunIdsByJob.has(id)) {
+    if (this.activeJobs.has(id)) {
       return {
         ok: false,
         status: "running",
@@ -1066,17 +1095,22 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     });
     return {
       ...outcome,
-      items: this.listSummaries({ includeDisabled: true }),
+      items: this.running ? this.listSummaries({ includeDisabled: true }) : [],
     };
   }
 
-  private async executeJob(
+  private executeJob(jobId: string, opts: ScheduleAttempt) {
+    this.cancelRetry(jobId);
+    const run = Promise.resolve().then(() => this.runJob(jobId, opts)).finally(() => {
+      if (this.activeJobs.get(jobId) === run) this.activeJobs.delete(jobId);
+    });
+    this.activeJobs.set(jobId, run);
+    return run;
+  }
+
+  private async runJob(
     jobId: string,
-    opts: {
-      triggerKind: ScheduleRunTriggerKind;
-      slotKey: string;
-      attempt: number;
-    },
+    opts: ScheduleAttempt,
   ): Promise<{ ok: boolean; status: string; preview?: string; error?: string }> {
     const job = this.store.getJob(jobId);
     if (!job) return { ok: false, status: "error", error: `Schedule "${jobId}" not found` };
@@ -1089,7 +1123,6 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       triggerKind: opts.triggerKind,
       startedAt,
     });
-    this.activeRunIdsByJob.set(job.id, run.id);
     this.emitEvent("schedules.run.updated", {
       host_id: this.getHostId(),
       job_id: job.id,
@@ -1152,17 +1185,19 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
 
       const botModelSel = this.ctx.lifeline.getModelSelection(`dm:${bot.id}`);
       const botEffort = this.ctx.lifeline.getReasoningEffort(`dm:${bot.id}`);
+      const target = job.delivery === "im" ? imTarget(job) : null;
       const res = await this.ctx.lifeline.sendTurn({
         lifelineKey,
         bot,
         isMainBot: this.ctx.team?.isMainBot(bot.id) ?? false,
-        isGroup: job.delivery === "im" ? job.isGroup : false,
+        isGroup: target?.isGroup ?? false,
         platform: job.delivery === "im" && job.platform ? job.platform : "schedule",
         channelId:
           job.delivery === "im" && job.channelId ? job.channelId : `schedule:${job.id}`,
         userId: "schedule",
         userName: `Automation: ${job.title}`,
-        isOwner: true,
+        isOwner: !target || Boolean(target.userId && job.platform &&
+          isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, job.platform, target.userId)),
         input: job.prompt,
         ...(botModelSel?.provider ? { provider: botModelSel.provider } : {}),
         ...(botModelSel?.model ? { model: botModelSel.model } : {}),
@@ -1285,7 +1320,7 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       slotKey: string;
     },
   ): { ok: boolean; status: string; title?: string; preview?: string; error?: string } {
-    this.activeRunIdsByJob.delete(jobId);
+    this.activeJobs.delete(jobId);
     this.runClaims.delete(runId);
 
     const finishedAt = this.nowFn();
@@ -1342,15 +1377,16 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       // Schedule bounded exponential backoff retry on error if retries remain.
       if (
         outcome.status === "error" &&
+        updated.enabled &&
         this.running &&
         this.timed &&
         outcome.attempt <= updated.maxRetries
       ) {
         const delayMs = Math.min(300_000, 15_000 * 2 ** (outcome.attempt - 1));
-        const prevTimer = this.retryTimers.get(jobId);
-        if (prevTimer) clearTimeout(prevTimer);
         const handle = setTimeout(() => {
+          if (this.retryTimers.get(jobId) !== handle) return;
           this.retryTimers.delete(jobId);
+          if (!this.running || this.activeJobs.has(jobId) || !this.store.getJob(jobId)?.enabled) return;
           void this.executeJob(jobId, {
             triggerKind: "retry",
             slotKey: outcome.slotKey,

@@ -1,489 +1,217 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
-import {
-  Context,
-  ScheduleService,
-  ScheduleStore,
-  computeNextRunAt,
-  formatScheduleWhen,
-} from "../dist/index.js";
+import { Context, ScheduleService, computeNextRunAt, describeScheduleSpec } from "../dist/index.js";
 
-function createTestHarness(opts = {}) {
-  let nowMs = opts.initialNowMs ?? Date.parse("2026-12-27T02:29:07.000Z"); // 10:29:07 Asia/Shanghai
-  const turns = [];
-  const sentMessages = [];
-  const busyKeys = new Set();
-  const events = [];
-  const tools = new Map();
+const due = Date.parse("2026-12-27T02:30:00Z");
+const timezone = "Asia/Shanghai";
+const morning = { id: "morning", title: "早间巡检", cron: "30 10 * * *", bot: "chief", prompt: "Check health" };
 
-  const bots = opts.bots ?? [
-    { id: "chief", name: "MBP Chief", private: false },
-    { id: "saki", name: "Saki", private: false },
-    { id: "secret", name: "Secret", private: true },
-  ];
-
+async function harness(t, { dbFile = false, timer = false, run } = {}) {
   const ctx = new Context();
+  const bots = [{ id: "chief", name: "Chief" }, { id: "saki", name: "Saki" }];
+  const busy = new Set();
+  const turns = [];
+  const sent = [];
+  let now = due - 53_000;
   ctx.root.megrezAgentPolicy = { owners: ["qq:10001"] };
-
   ctx.provide("team");
   ctx.team = {
-    findBotByRef: (ref) => bots.find((b) => b.id === ref || b.name === ref),
-    isMainBot: (id) => id === "chief",
+    getBot: (id) => bots.find((bot) => bot.id === id),
     getDefaultBot: () => bots[0],
-    getExtraPromptForBot: () => undefined,
-    getDisabledToolsForBot: () => undefined,
-    consumePendingNotesForBot: () => undefined,
+    listBots: () => bots,
+    isMainBot: (id) => id === "chief",
   };
-
-  let turnImpl =
-    opts.turnImpl ??
-    (async (req) => {
-      turns.push(req);
-      return {
-        lifelineKey: req.lifelineKey,
-        partNumber: 1,
-        sessionId: "sess-1",
-        text: `Ran ${req.lifelineKey}`,
-      };
-    });
-
   ctx.provide("lifeline");
   ctx.lifeline = {
-    isBusy: (key) => busyKeys.has(key),
-    sendTurn: (req) => turnImpl(req),
-  };
-
-  ctx.provide("mizar");
-  ctx.mizar = {
-    registerTool: async (tool) => {
-      tools.set(tool.name, tool);
+    registerSessionHook: () => () => {},
+    isBusy: (key) => busy.has(key),
+    getModelSelection: () => null,
+    getReasoningEffort: () => null,
+    async sendTurn(req) {
+      turns.push(req);
+      const text = run ? await run(req) : req.lifelineKey;
+      return { lifelineKey: req.lifelineKey, partNumber: 1, sessionId: "s", text };
     },
   };
-
-  if (opts.adapterBots) {
-    for (const ab of opts.adapterBots) {
-      ctx.bots.push(ab);
-    }
+  for (const platform of ["qq", "telegram"]) {
+    ctx.bots.push({ platform, isActive: true, async sendMessage(channelId, text) {
+      sent.push({ platform, channelId, text });
+    } });
   }
-
-  ctx.plugin(ScheduleService, {
-    timezone: "Asia/Shanghai",
-    dbFile: opts.dbFile ?? false,
-    startupDelayMs: 0,
-    misfireGraceSec: opts.misfireGraceSec ?? 300,
-    retryBaseSec: opts.retryBaseSec ?? 10,
-    jobs: opts.jobs ?? [],
-    nowFn: () => nowMs,
-  });
-
-  return {
-    ctx,
-    turns,
-    sentMessages,
-    busyKeys,
-    events,
-    tools,
-    getNow: () => nowMs,
-    setNow: (ms) => {
-      nowMs = ms;
-    },
-    advanceMs: (delta) => {
-      nowMs += delta;
-    },
-    setTurnImpl: (fn) => {
-      turnImpl = fn;
-    },
-    async start() {
-      await ctx.start();
-      ctx.schedules.onEvent((event, payload) => {
-        events.push({ event, payload });
-      });
-    },
-    async stop() {
-      await ctx.stop();
-    },
-  };
+  ctx.plugin(ScheduleService, { defaultTimezone: timezone, now: () => now, timer, dbFile });
+  await ctx.start();
+  let stopped;
+  const stop = () => stopped ??= ctx.stop();
+  t.after(stop);
+  const svc = ctx.schedules;
+  async function tick(at) {
+    now = at;
+    const started = svc.tick();
+    await setImmediate();
+    return started;
+  }
+  return { ctx, svc, busy, turns, sent, stop, tick };
 }
 
-test("fires 5-field cron accurately even when ticked at non-:00 second phase and never double-fires", async () => {
-  const h = createTestHarness({
-    initialNowMs: Date.parse("2026-12-27T02:29:07.000Z"), // 10:29:07 CST
-  });
-  await h.start();
-  try {
-    const job = h.ctx.schedules.createRuntimeJob({
-      id: "morning-check",
-      title: "早间巡检",
-      cron: "30 10 * * *",
-      bot: "chief",
-      delivery: "herdr",
-      prompt: "Check cluster health",
-    });
+test("five-field cron fires past the second boundary only once in an isolated session", async (t) => {
+  const { svc, tick, turns } = await harness(t);
+  const job = svc.createJob(morning);
+  assert.equal(job.when, morning.cron);
+  assert.equal(job.nextRunAt, due);
+  assert.deepEqual(await tick(due + 17_000), [job.id]);
+  assert.deepEqual(await tick(due + 47_000), []);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].lifelineKey, "schedule:morning");
+  assert.equal(turns[0].platform, "schedule");
+  assert.equal(svc.getSummary(job.id).lastStatus, "ok");
+  assert.equal(svc.getSummary(job.id).nextRunAt, due + 86_400_000);
+});
 
-    assert.equal(job.when, "每天 10:30");
-    assert.equal(job.nextRunAt, Date.parse("2026-12-27T02:30:00.000Z"));
+test("private IM targets stay isolated and only explicit owners get owner permissions", async (t) => {
+  const { svc, turns, sent } = await harness(t);
+  for (const [id, channelId, owner] of [["guest", "private:99999", false], ["owner", "private:10001", true]]) {
+    const job = svc.createJob({ ...morning, id, bot: "saki", delivery: "im", platform: "qq", channelId });
+    assert.equal(job.isGroup, false);
+    assert.equal((await svc.runNow(id)).ok, true);
+    assert.equal(turns.at(-1).lifelineKey, `schedule:${id}`);
+    assert.equal(turns.at(-1).isOwner, owner);
+    assert.deepEqual(sent.at(-1), { platform: "qq", channelId, text: `schedule:${id}` });
+  }
+  assert.equal(sent.length, 2);
+});
 
-    // Tick at 10:30:17 (NOT :00!) — old croner.match() bug would miss this completely!
-    h.setNow(Date.parse("2026-12-27T02:30:17.000Z"));
-    await h.ctx.schedules.tick();
-    await new Promise((r) => setTimeout(r, 20));
-
-    assert.equal(h.turns.length, 1);
-    assert.equal(h.turns[0].lifelineKey, "dm:chief");
-    assert.equal(h.turns[0].platform, "schedule");
-
-    const updated = h.ctx.schedules.getJob("morning-check");
-    assert.equal(updated.lastStatus, "ok");
-    assert.equal(updated.nextRunAt, Date.parse("2026-12-28T02:30:00.000Z"));
-
-    // Tick again at 10:30:47 — must NOT double-fire
-    h.setNow(Date.parse("2026-12-27T02:30:47.000Z"));
-    await h.ctx.schedules.tick();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(h.turns.length, 1);
-  } finally {
-    await h.stop();
+test("Telegram DMs and groups receive reports without sharing their conversation", async (t) => {
+  const { svc, turns, sent } = await harness(t);
+  for (const [id, channelId, isGroup] of [["tg-dm", "123456789", false], ["tg-group", "-100123456789", true]]) {
+    const job = svc.createJob({ ...morning, id, delivery: "im", platform: "telegram", channelId });
+    assert.equal(job.isGroup, isGroup);
+    assert.equal((await svc.runNow(id)).ok, true);
+    assert.equal(turns.at(-1).isGroup, isGroup);
+    assert.equal(turns.at(-1).isOwner, false);
+    assert.equal(turns.at(-1).lifelineKey, `schedule:${id}`);
+    assert.equal(sent.at(-1).channelId, channelId);
   }
 });
 
-test("isolates non-owner private IM delivery and detects Telegram DM vs group correctly", async () => {
-  const sent = [];
-  const h = createTestHarness({
-    adapterBots: [
-      {
-        isActive: true,
-        platform: "qq",
-        sendMessage: async (channelId, text) => {
-          sent.push({ platform: "qq", channelId, text });
-        },
-      },
-      {
-        isActive: true,
-        platform: "telegram",
-        sendMessage: async (channelId, text) => {
-          sent.push({ platform: "telegram", channelId, text });
-        },
-      },
-    ],
-  });
-  await h.start();
-  try {
-    const guestDm = h.ctx.schedules.createRuntimeJob({
-      id: "guest-dm",
-      cron: "0 9 * * *",
-      bot: "saki",
-      delivery: "im",
-      platform: "qq",
-      channelId: "private:99999",
-      prompt: "Say hello",
-    });
-    assert.equal(guestDm.isGroup, false);
-
-    const ownerDm = h.ctx.schedules.createRuntimeJob({
-      id: "owner-dm",
-      cron: "0 9 * * *",
-      bot: "saki",
-      delivery: "im",
-      platform: "qq",
-      channelId: "private:10001",
-      prompt: "Report to owner",
-    });
-
-    const tgDm = h.ctx.schedules.createRuntimeJob({
-      id: "tg-dm",
-      cron: "0 9 * * *",
-      bot: "saki",
-      delivery: "im",
-      platform: "telegram",
-      channelId: "123456789",
-      prompt: "TG DM",
-    });
-    assert.equal(tgDm.isGroup, false);
-
-    const tgGroup = h.ctx.schedules.createRuntimeJob({
-      id: "tg-group",
-      cron: "0 9 * * *",
-      bot: "saki",
-      delivery: "im",
-      platform: "telegram",
-      channelId: "-100123456789",
-      prompt: "TG Group",
-    });
-    assert.equal(tgGroup.isGroup, true);
-
-    await h.ctx.schedules.runJobNow(guestDm.id);
-    await h.ctx.schedules.runJobNow(ownerDm.id);
-
-    assert.equal(h.turns[0].lifelineKey, "dm:qq:99999:saki");
-    assert.equal(h.turns[0].isOwner, false);
-
-    assert.equal(h.turns[1].lifelineKey, "dm:saki");
-    assert.equal(h.turns[1].isOwner, true);
-    assert.equal(sent.length, 2);
-  } finally {
-    await h.stop();
-  }
+test("busy schedule defers one slot and runs once when idle", async (t) => {
+  const { svc, tick, turns, busy } = await harness(t);
+  svc.createJob(morning);
+  busy.add("schedule:morning");
+  assert.deepEqual(await tick(due + 5_000), []);
+  assert.equal(turns.length, 0);
+  assert.equal(svc.getSummary(morning.id).deferReason, "bot_busy");
+  busy.clear();
+  assert.deepEqual(await tick(due + 20_000), [morning.id]);
+  assert.equal(turns.length, 1);
+  assert.equal(svc.getSummary(morning.id).deferReason, null);
+  assert.equal(svc.getSummary(morning.id).lastStatus, "ok");
 });
 
-test("defers execution when bot lifeline is busy and runs immediately once idle", async () => {
-  const h = createTestHarness({
-    initialNowMs: Date.parse("2026-12-27T02:29:00.000Z"),
-  });
-  await h.start();
-  try {
-    h.ctx.schedules.createRuntimeJob({
-      id: "busy-check",
-      cron: "30 10 * * *",
-      bot: "chief",
-      delivery: "herdr",
-      prompt: "Check status",
-    });
-
-    h.busyKeys.add("dm:chief");
-    h.setNow(Date.parse("2026-12-27T02:30:05.000Z"));
-    await h.ctx.schedules.tick();
-    await new Promise((r) => setTimeout(r, 20));
-
-    assert.equal(h.turns.length, 0);
-    assert.equal(h.ctx.schedules.getJob("busy-check").deferReason, "bot_busy");
-
-    // Bot becomes idle -> next tick fires immediately and clears deferReason
-    h.busyKeys.delete("dm:chief");
-    h.setNow(Date.parse("2026-12-27T02:30:20.000Z"));
-    await h.ctx.schedules.tick();
-    await new Promise((r) => setTimeout(r, 20));
-
-    assert.equal(h.turns.length, 1);
-    const after = h.ctx.schedules.getJob("busy-check");
-    assert.equal(after.deferReason, null);
-    assert.equal(after.lastStatus, "ok");
-  } finally {
-    await h.stop();
-  }
+test("skip policy records a late slot and advances without a storm", async (t) => {
+  const { svc, tick, turns } = await harness(t);
+  svc.createJob({ ...morning, misfirePolicy: "skip" });
+  await tick(due + 25 * 60_000);
+  await tick(due + 26 * 60_000);
+  assert.equal(turns.length, 0);
+  const job = svc.getSummary(morning.id);
+  assert.equal(job.lastStatus, "skipped");
+  assert.equal(job.nextRunAt, due + 86_400_000);
+  const runs = svc.listRuns(morning.id);
+  assert.equal(runs.length, 1);
+  assert.match(runs[0].outputPreview, /misfired slot/);
 });
 
-test("skips misfire beyond grace window and advances nextRunAt without storm", async () => {
-  const h = createTestHarness({
-    initialNowMs: Date.parse("2026-12-27T02:29:00.000Z"),
-    misfireGraceSec: 300,
-  });
-  await h.start();
-  try {
-    h.ctx.schedules.createRuntimeJob({
-      id: "misfire-test",
-      cron: "30 10 * * *",
-      bot: "chief",
-      delivery: "herdr",
-      prompt: "Check",
-    });
-
-    // Wake up 25 minutes late (beyond 5-minute grace window)
-    h.setNow(Date.parse("2026-12-27T02:55:00.000Z"));
-    await h.ctx.schedules.tick();
-
-    assert.equal(h.turns.length, 0);
-    const job = h.ctx.schedules.getJob("misfire-test");
-    assert.equal(job.lastStatus, "skipped");
-    assert.match(job.lastError ?? "", /Misfire/);
-    assert.equal(job.nextRunAt, Date.parse("2026-12-28T02:30:00.000Z"));
-  } finally {
-    await h.stop();
-  }
-});
-
-test("retries transient errors on same slot and flags needs_attention after repeated failures", async () => {
+test("retry retains slot identity, flags repeated failures and clears the alert after recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
-  const h = createTestHarness({
-    initialNowMs: Date.parse("2026-12-27T02:29:00.000Z"),
-    retryBaseSec: 10,
-    turnImpl: async (req) => {
-      calls++;
-      if (calls === 1) throw new Error("transient network reset");
-      return { lifelineKey: req.lifelineKey, partNumber: 1, sessionId: "s", text: "Recovered OK" };
-    },
-  });
-  await h.start();
-  try {
-    h.ctx.schedules.createRuntimeJob({
-      id: "flaky-job",
-      cron: "30 10 * * *",
-      bot: "chief",
-      delivery: "herdr",
-      maxRetries: 2,
-      prompt: "Check flaky endpoint",
-    });
+  const { svc, tick } = await harness(t, { timer: true, run() {
+    if (++calls <= 2) throw new Error("transient network reset");
+    return "Recovered OK";
+  } });
+  svc.createJob({ ...morning, maxRetries: 2 });
+  await tick(due + 5_000);
+  assert.equal(calls, 1);
+  assert.equal(svc.getSummary(morning.id).lastStatus, "error");
+  t.mock.timers.tick(15_000);
+  await setImmediate();
+  assert.equal(calls, 2);
+  assert.equal(svc.getSummary(morning.id).lastStatus, "needs_attention");
+  t.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.equal(calls, 3);
+  assert.equal(svc.getSummary(morning.id).lastStatus, "ok");
+  assert.equal(svc.getSummary(morning.id).consecutiveFailures, 0);
+  const runs = svc.listRuns(morning.id).sort((a, b) => a.attempt - b.attempt);
+  assert.deepEqual(runs.map((r) => r.attempt), [1, 2, 3]);
+  assert.deepEqual(runs.map((r) => r.triggerKind), ["schedule", "retry", "retry"]);
+  assert.ok(runs.every((r) => r.slotKey === `slot:${due}`));
+});
 
-    // First attempt fails -> retry queued at +10s
-    h.setNow(Date.parse("2026-12-27T02:30:05.000Z"));
-    await h.ctx.schedules.tick();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(calls, 1);
-    assert.equal(h.ctx.schedules.getJob("flaky-job").lastStatus, "error");
-
-    // Advance 12s -> retry runs on same slot and succeeds!
-    h.advanceMs(12_000);
-    await h.ctx.schedules.tick();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(calls, 2);
-    const recovered = h.ctx.schedules.getJob("flaky-job");
-    assert.equal(recovered.lastStatus, "ok");
-    assert.equal(recovered.consecutiveFailures, 0);
-    assert.equal(h.ctx.schedules.listRuns("flaky-job").length, 2);
-  } finally {
-    await h.stop();
+test("schedule_create cannot overwrite another bot's job or a configured job", async (t) => {
+  const { ctx, svc } = await harness(t);
+  svc.createJob(morning);
+  svc.store.upsertJob({ ...svc.store.getJob(morning.id), id: "configured", source: "config" });
+  for (const [botId, id] of [["saki", morning.id], ["chief", "configured"]]) {
+    ctx.sessionContext.set("mizar", botId, { botId, isOwner: true, isMainBot: botId === "chief" });
+    const result = await ctx.agentTools.invoke("mizar", {
+      name: "schedule_create", callId: id, sessionId: botId,
+      args: { ...morning, id, bot: botId, prompt: "Replacement" },
+    }, async () => {});
+    assert.equal(result.isError, true);
+    assert.match(result.text, /already exists/);
+    assert.equal(svc.getSummary(id).prompt, morning.prompt);
+    assert.equal(svc.getSummary(id).bot, "chief");
   }
+  assert.equal(svc.getSummary("configured").source, "config");
 });
 
-test("manage_cron blocks unauthorized overwrite of another bot's or config job", async () => {
-  const h = createTestHarness({
-    jobs: [
-      {
-        id: "cfg-job",
-        cron: "0 8 * * *",
-        bot: "chief",
-        delivery: "herdr",
-        prompt: "Config job",
-      },
-    ],
-  });
-  await h.start();
-  try {
-    h.ctx.schedules.createRuntimeJob({
-      id: "chief-job",
-      cron: "0 9 * * *",
-      bot: "chief",
-      delivery: "herdr",
-      prompt: "Chief job",
-    });
-
-    const tool = h.tools.get("manage_cron");
-    assert.ok(tool, "manage_cron tool should be registered");
-
-    // Ordinary bot `saki` tries to overwrite `chief-job`
-    const res1 = await tool.execute(
-      { action: "add", id: "chief-job", cron: "* * * * *", prompt: "Hijacked" },
-      { botId: "saki" },
-    );
-    assert.equal(res1.isError, true);
-    assert.equal(h.ctx.schedules.getJob("chief-job").prompt, "Chief job");
-
-    // Even main bot cannot overwrite config-sourced job via runtime add
-    const res2 = await tool.execute(
-      { action: "add", id: "cfg-job", cron: "* * * * *", prompt: "Hijacked" },
-      { botId: "chief" },
-    );
-    assert.equal(res2.isError, true);
-    assert.equal(h.ctx.schedules.getJob("cfg-job").prompt, "Config job");
-  } finally {
-    await h.stop();
-  }
+test("restart preserves disabled config jobs and recovers interrupted runs once", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "megrez-schedules-"));
+  const dbFile = path.join(dir, "jobs.sqlite");
+  const first = await harness(t, { dbFile });
+  first.svc.createJob(morning);
+  first.svc.store.upsertJob({ ...first.svc.store.getJob(morning.id), source: "config" });
+  first.svc.updateJob(morning.id, { enabled: false });
+  assert.equal(first.svc.getSummary(morning.id).enabled, false);
+  const run = first.svc.store.startRun({ jobId: morning.id, slotKey: "interrupted", attempt: 1, triggerKind: "schedule" });
+  assert.ok(run.id > 0);
+  await first.stop();
+  const second = await harness(t, { dbFile });
+  assert.equal(second.svc.getSummary(morning.id).enabled, false);
+  assert.equal(second.svc.getSummary(morning.id).source, "config");
+  assert.equal(second.svc.store.getRun(run.id).status, "error");
+  assert.equal(second.svc.store.recoverInterruptedRuns(), 0);
+  await second.stop();
+  rmSync(dir, { recursive: true, force: true });
 });
 
-test("preserves runtime disable override on config jobs across re-sync and recovers stale running rows", async () => {
-  const store = new ScheduleStore(false);
-  try {
-    store.syncConfiguredJobs(
-      [
-        {
-          id: "daily-brief",
-          cron: "0 9 * * *",
-          bot: "chief",
-          delivery: "herdr",
-          prompt: "Brief",
-        },
-      ],
-      "Asia/Shanghai",
-    );
-    assert.equal(store.getJob("daily-brief").enabled, true);
-
-    store.setJobEnabled("daily-brief", false);
-    assert.equal(store.getJob("daily-brief").enabled, false);
-
-    // Re-sync same config (simulating restart) — must stay disabled!
-    store.syncConfiguredJobs(
-      [
-        {
-          id: "daily-brief",
-          cron: "0 9 * * *",
-          bot: "chief",
-          delivery: "herdr",
-          prompt: "Brief",
-        },
-      ],
-      "Asia/Shanghai",
-    );
-    assert.equal(store.getJob("daily-brief").enabled, false);
-
-    // Simulate stale crashed run
-    const runId = store.beginRun({
-      jobId: "daily-brief",
-      slotKey: "2026-12-27 09:00",
-      attempt: 1,
-      triggerKind: "schedule",
-    });
-    assert.ok(runId > 0);
-    const recovered = store.recoverStaleRuns();
-    assert.equal(recovered, 1);
-    assert.equal(store.listRuns("daily-brief")[0].status, "error");
-  } finally {
-    store.close();
-  }
+test("stop drains an in-flight run before closing SQLite", async (t) => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { svc, stop } = await harness(t, { run() {
+    started.resolve();
+    return finish.promise;
+  } });
+  svc.createJob(morning);
+  const pending = svc.runNow(morning.id);
+  await started.promise;
+  const stopping = stop();
+  await setImmediate();
+  finish.resolve("Done");
+  const [result] = await Promise.all([pending, stopping]);
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "ok");
 });
 
-test("stop() drains in-flight job gracefully without post-close SQLite crash", async () => {
-  let resolveTurn;
-  const h = createTestHarness({
-    turnImpl: (req) =>
-      new Promise((resolve) => {
-        resolveTurn = () =>
-          resolve({ lifelineKey: req.lifelineKey, partNumber: 1, sessionId: "s", text: "Done" });
-      }),
-  });
-  await h.start();
-
-  h.ctx.schedules.createRuntimeJob({
-    id: "slow-job",
-    kind: "interval",
-    intervalSec: 60,
-    bot: "chief",
-    delivery: "herdr",
-    prompt: "Slow task",
-  });
-
-  const runPromise = h.ctx.schedules.runJobNow("slow-job");
-  await new Promise((r) => setTimeout(r, 15));
-
-  // Trigger stop while turn is still running, then resolve turn 30ms later
-  const stopPromise = h.stop();
-  setTimeout(() => resolveTurn(), 30);
-
-  const outcome = await runPromise;
-  await stopPromise;
-  assert.equal(outcome.ok, true);
-  assert.equal(outcome.status, "ok");
-});
-
-test("formats cron, interval, and once schedules into human-readable labels", () => {
-  assert.equal(
-    formatScheduleWhen({ kind: "cron", cron: "30 9 * * 1-5", timezone: "Asia/Shanghai" }),
-    "工作日 09:30",
-  );
-  assert.equal(
-    formatScheduleWhen({ kind: "interval", intervalSec: 1800, timezone: "Asia/Shanghai" }),
-    "每 30 分钟",
-  );
-  assert.equal(
-    formatScheduleWhen({
-      kind: "once",
-      runAt: Date.parse("2026-12-28T01:00:00.000Z"),
-      timezone: "Asia/Shanghai",
-    }),
-    "2026-12-28 09:00 仅一次",
-  );
-  const next = computeNextRunAt(
-    { kind: "interval", intervalSec: 300, timezone: "Asia/Shanghai" },
-    1_000_000,
-  );
-  assert.equal(next, 1_300_000);
+test("cron, interval and once summaries retain the configured timezone and cadence", () => {
+  assert.equal(describeScheduleSpec({ kind: "cron", cron: "30 9 * * 1-5", timezone }), "30 9 * * 1-5");
+  const interval = { kind: "interval", intervalSec: 1800, timezone, enabled: true };
+  assert.equal(describeScheduleSpec(interval), "Every 30m");
+  assert.equal(computeNextRunAt(interval, due), due + 1_800_000);
+  assert.equal(describeScheduleSpec({ kind: "once", runAt: due, timezone }), "Once at 2026-12-27 10:30:00");
 });
