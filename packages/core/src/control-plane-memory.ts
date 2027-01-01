@@ -46,8 +46,10 @@ export interface MutateSharedMemoryInput {
   actor?: string;
 }
 
-function normalizeGlobalScope(_raw?: string): GlobalMemoryScope {
-  return "global";
+function parseGlobalScope(raw: unknown): GlobalMemoryScope {
+  if (raw === undefined) return "global";
+  if (typeof raw === "string" && raw.trim().toLowerCase() === "global") return "global";
+  throw new Error("Unsupported memory scope " + JSON.stringify(raw) + ". Only global is supported.");
 }
 
 function normalizeTopic(raw?: string): string {
@@ -136,15 +138,17 @@ export class ControlPlaneMemoryStore {
         .prepare("INSERT OR REPLACE INTO cp_meta (key, value, updated_at) VALUES ('memory_rev', '0', ?)")
         .run(Date.now());
     }
-    // Unify any legacy 'owner'/'fleet' rows into single 'global' L1 scope.
-    const migrated = this.db
-      .prepare("UPDATE cp_memory_entries SET scope = 'global' WHERE scope != 'global'")
-      .run();
-    this.db
-      .prepare("UPDATE cp_memory_proposals SET target_scope = 'global' WHERE target_scope != 'global'")
-      .run();
-    if (Number(migrated.changes ?? 0) > 0) {
-      this.bumpMemoryRev();
+    const legacyEntries = this.db
+      .prepare("SELECT COUNT(*) AS c FROM cp_memory_entries WHERE scope != 'global'")
+      .get() as { c?: number } | undefined;
+    if (Number(legacyEntries?.c ?? 0) > 0) {
+      throw new Error("Legacy global memory scopes found; refusing to rewrite or hide stored rows.");
+    }
+    const legacyProposals = this.db
+      .prepare("SELECT COUNT(*) AS c FROM cp_memory_proposals WHERE target_scope != 'global'")
+      .get() as { c?: number } | undefined;
+    if (Number(legacyProposals?.c ?? 0) > 0) {
+      throw new Error("Legacy global memory proposal scopes found; refusing to rewrite or hide stored rows.");
     }
   }
 
@@ -174,7 +178,7 @@ export class ControlPlaneMemoryStore {
     }
     return {
       id: String(row.id),
-      scope: normalizeGlobalScope(String(row.scope)),
+      scope: parseGlobalScope(String(row.scope)),
       topic: String(row.topic || ""),
       text: String(row.text || ""),
       tags,
@@ -198,7 +202,7 @@ export class ControlPlaneMemoryStore {
     return {
       id: String(row.id),
       fromBot: String(row.from_bot || "bot"),
-      targetScope: normalizeGlobalScope(String(row.target_scope)),
+      targetScope: parseGlobalScope(String(row.target_scope)),
       action: (String(row.action || "add") as "add" | "replace" | "forget"),
       topic: String(row.topic || ""),
       text: String(row.text || ""),
@@ -215,9 +219,10 @@ export class ControlPlaneMemoryStore {
   listEntries(opts: { scope?: GlobalMemoryScope; includeDeleted?: boolean } = {}): ControlPlaneMemoryEntry[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
-    if (opts.scope) {
+    if (opts.scope !== undefined) {
+      const scope = parseGlobalScope(opts.scope);
       clauses.push("scope = ?");
-      params.push(opts.scope);
+      params.push(scope);
     }
     if (!opts.includeDeleted) {
       clauses.push("deleted = 0");
@@ -250,7 +255,10 @@ export class ControlPlaneMemoryStore {
       const byId = this.db
         .prepare("SELECT * FROM cp_memory_entries WHERE id = ? AND deleted = 0")
         .get(id.trim()) as Record<string, unknown> | undefined;
-      if (byId) return this.mapEntry(byId);
+      if (byId) {
+        const entry = this.mapEntry(byId);
+        if (!scope || entry.scope === scope) return entry;
+      }
     }
     const needle = String(match ?? id ?? "").trim().toLowerCase();
     if (!needle) return null;
@@ -274,7 +282,12 @@ export class ControlPlaneMemoryStore {
     const now = Date.now();
 
     if (input.action === "add") {
-      const scope = normalizeGlobalScope(input.scope);
+      let scope: GlobalMemoryScope;
+      try {
+        scope = parseGlobalScope(input.scope);
+      } catch (err) {
+        return { ok: false, rev: this.getMemoryRev(), reason: err instanceof Error ? err.message : String(err) };
+      }
       const topic = normalizeTopic(input.topic);
       const text = String(input.text ?? "").replace(/\s+/g, " ").trim();
       if (!text) return { ok: false, rev: this.getMemoryRev(), reason: "Memory text is required" };
@@ -309,7 +322,12 @@ export class ControlPlaneMemoryStore {
     }
 
     if (input.action === "replace") {
-      const scope = input.scope ? normalizeGlobalScope(input.scope) : undefined;
+      let scope: GlobalMemoryScope | undefined;
+      try {
+        scope = input.scope !== undefined ? parseGlobalScope(input.scope) : undefined;
+      } catch (err) {
+        return { ok: false, rev: this.getMemoryRev(), reason: err instanceof Error ? err.message : String(err) };
+      }
       const target = this.findEntry(scope, input.id, input.match);
       if (!target) return { ok: false, rev: this.getMemoryRev(), reason: "No matching shared memory entry found" };
       const text = String(input.text ?? "").replace(/\s+/g, " ").trim();
@@ -331,7 +349,12 @@ export class ControlPlaneMemoryStore {
     }
 
     if (input.action === "forget") {
-      const scope = input.scope ? normalizeGlobalScope(input.scope) : undefined;
+      let scope: GlobalMemoryScope | undefined;
+      try {
+        scope = input.scope !== undefined ? parseGlobalScope(input.scope) : undefined;
+      } catch (err) {
+        return { ok: false, rev: this.getMemoryRev(), reason: err instanceof Error ? err.message : String(err) };
+      }
       const target = this.findEntry(scope, input.id, input.match);
       if (!target) return { ok: false, rev: this.getMemoryRev(), reason: "No matching shared memory entry found" };
       const rev = this.bumpMemoryRev();
@@ -342,7 +365,12 @@ export class ControlPlaneMemoryStore {
     }
 
     if (input.action === "pin") {
-      const scope = input.scope ? normalizeGlobalScope(input.scope) : undefined;
+      let scope: GlobalMemoryScope | undefined;
+      try {
+        scope = input.scope !== undefined ? parseGlobalScope(input.scope) : undefined;
+      } catch (err) {
+        return { ok: false, rev: this.getMemoryRev(), reason: err instanceof Error ? err.message : String(err) };
+      }
       const target = this.findEntry(scope, input.id, input.match);
       if (!target) return { ok: false, rev: this.getMemoryRev(), reason: "No matching shared memory entry found" };
       const nextPinned = input.pinned !== undefined ? Boolean(input.pinned) : !target.pinned;
@@ -355,8 +383,14 @@ export class ControlPlaneMemoryStore {
     }
 
     if (input.action === "tidy") {
+      let scope: GlobalMemoryScope | undefined;
+      try {
+        scope = input.scope !== undefined ? parseGlobalScope(input.scope) : undefined;
+      } catch (err) {
+        return { ok: false, rev: this.getMemoryRev(), reason: err instanceof Error ? err.message : String(err) };
+      }
       const entries = this.listEntries({
-        scope: input.scope ? normalizeGlobalScope(input.scope) : undefined,
+        scope,
         includeDeleted: false,
       });
       let changes = 0;
@@ -400,7 +434,10 @@ export class ControlPlaneMemoryStore {
     tags?: string[];
     reason?: string;
   }): { proposal: ControlPlaneMemoryProposal; deduplicated: boolean } {
-    const targetScope = normalizeGlobalScope(opts.targetScope);
+    if (typeof opts.targetScope !== "string" || opts.targetScope.trim().toLowerCase() !== "global") {
+      throw new Error("Unsupported proposal scope " + JSON.stringify(opts.targetScope) + ". Only global is supported.");
+    }
+    const targetScope: GlobalMemoryScope = "global";
     const action = opts.action === "replace" || opts.action === "forget" ? opts.action : "add";
     const topic = normalizeTopic(opts.topic);
     const text = String(opts.text ?? "").replace(/\s+/g, " ").trim();

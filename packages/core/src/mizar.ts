@@ -12,7 +12,7 @@ import {
 import type { Context } from "cordis";
 
 import { Logger, Service } from "./runtime.js";
-import { DEFAULT_MEGREZ_IDENTITY, type MegrezStewardConfig } from "./config.js";
+import type { MegrezStewardConfig } from "./config.js";
 import { McpConfigManager } from "./mcp.js";
 
 const logger = new Logger("megrez:mizar");
@@ -74,7 +74,7 @@ export interface MizarCodemodeConfig {
   timeoutMs?: number;
 }
 
-export interface MizarServiceConfig extends MizarClientOptions {
+export interface MizarServiceConfig extends Omit<MizarClientOptions, "identity" | "identityFile" | "personality"> {
   steward?: MegrezStewardConfig;
   defaultProvider?: string;
   defaultModel?: string;
@@ -90,8 +90,12 @@ export class MizarService extends Service<MizarServiceConfig> {
   readonly workspace: string;
   readonly defaultProvider?: string;
   readonly defaultModel?: string;
-  readonly codemodeOnly: boolean;
+  private readonly requestedCodemodeOnly: boolean;
   codemodeConfig: MizarCodemodeConfig | null = null;
+
+  get codemodeOnly(): boolean {
+    return this.codemodeConfig?.onlyMode === true;
+  }
 
   private starting?: Promise<void>;
   private readonly activatedToolsBySession = new Map<string, Set<string>>();
@@ -113,20 +117,10 @@ export class MizarService extends Service<MizarServiceConfig> {
     this.workspace = config.workspace;
     this.defaultProvider = config.defaultProvider;
     this.defaultModel = config.defaultModel;
-    this.codemodeOnly = config.codemodeOnly !== false;
+    this.requestedCodemodeOnly = config.codemodeOnly !== false;
 
     const { defaultProvider: _dp, defaultModel: _dm, codemodeOnly: _cm, steward: _steward, ...clientOpts } = config;
-    const effectiveIdentity =
-      clientOpts.identity !== undefined
-        ? clientOpts.identity
-        : clientOpts.identityFile !== undefined
-          ? undefined
-          : DEFAULT_MEGREZ_IDENTITY;
-
-    this.client = new MizarClient({
-      ...clientOpts,
-      ...(effectiveIdentity !== undefined ? { identity: effectiveIdentity } : {}),
-    });
+    this.client = new MizarClient({ ...clientOpts, identity: "" });
     this.mcp = new McpConfigManager(this.client, {
       workspace: config.workspace,
       isolated: config.isolated,
@@ -152,6 +146,7 @@ export class MizarService extends Service<MizarServiceConfig> {
     const reporter = this.ctx.health?.claim("mizar", this.ctx);
     try {
       const ready = await this.client.start();
+      await this.client.setPromptSection({ id: "agent_instructions", order: 80, content: "" });
       this.started = true;
       // Swallow asynchronous EPIPE / destroyed-stream errors on the bridge child stdin pipe
       const procStdin = (
@@ -175,25 +170,22 @@ export class MizarService extends Service<MizarServiceConfig> {
         logger.warn(`Mizar bridge stdin error: ${err.message}`);
       });
       this.startModelsWatcher();
-      // Mizar bridge does not inherit settings.json codemode.onlyMode; enforce it explicitly.
-      if (this.codemodeOnly && !this.config.mock) {
-        const cm = await this.client
-          .call<{
+      if (this.requestedCodemodeOnly) {
+        if (this.config.mock) {
+          this.codemodeConfig = null;
+        } else {
+          const cm = await this.client.call<{
             enabled?: boolean;
             onlyMode?: boolean;
             maxWorkers?: number;
             timeoutMs?: number;
-          }>("codemode.set_config", { onlyMode: true })
-          .catch((err) => {
-            logger.warn(
-              `Failed to enable Mizar codemode-only mode: ${err instanceof Error ? err.message : String(err)}`,
-            );
-            return null;
-          });
-        if (cm) {
+          }>("codemode.set_config", { onlyMode: true });
+          if (!cm || cm.enabled === false || cm.onlyMode !== true) {
+            throw new Error("Mizar did not confirm codemode-only tool mode");
+          }
           this.codemodeConfig = {
-            enabled: cm.enabled !== false,
-            onlyMode: cm.onlyMode === true,
+            enabled: true,
+            onlyMode: true,
             ...(typeof cm.maxWorkers === "number" ? { maxWorkers: cm.maxWorkers } : {}),
             ...(typeof cm.timeoutMs === "number" ? { timeoutMs: cm.timeoutMs } : {}),
           };
@@ -220,6 +212,7 @@ export class MizarService extends Service<MizarServiceConfig> {
       );
       this.client.onUnexpectedExit((info) => {
         this.started = false;
+        this.codemodeConfig = null;
         reporter?.error(
           `bridge exited unexpectedly (code=${info.code}, signal=${info.signal})`,
         );
@@ -243,6 +236,7 @@ export class MizarService extends Service<MizarServiceConfig> {
     await this.starting?.catch(() => undefined);
     if (!this.started) return;
     this.started = false;
+    this.codemodeConfig = null;
     this.stopModelsWatcher();
     await this.client.stop().catch(() => undefined);
   }

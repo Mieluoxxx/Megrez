@@ -1,47 +1,21 @@
 ---- MODULE LifelineQueue ----
 EXTENDS Naturals, Sequences, TLC
 
-\* Models a single lifeline in packages/core/src/lifeline.ts.
-\* Covers: sendTurn, enqueueTurn, promoteQueuedToSteer (with cancelPromoting),
-\* removeQueued, stopTurn({ clearQueue: true }), executeTurn (finally awaiting
-\* observers.onTurnEnd before deleting activeLifelines), and drainPendingQueue.
-\*
-\* Intentionally abstracted away:
-\* - Persistence/SQLite mirror (this.chatIndex.enqueuePending / removePending)
-\* - Multiple independent lifelineKeys (keys do not share queue or promoting state)
-\* - Engine internals beyond accepting or rejecting an in-flight steer prompt
-\* - Multi-observer fanout details (collapsed into one async onTurnEnd window)
-
 CONSTANTS Msgs, NONE
-
-VARIABLES
-  queue,                 \* Seq(Msgs): pendingQueues.get(key)
-  active,                \* BOOLEAN: activeLifelines.has(key)
-  onTurnEndPending,      \* BOOLEAN: inside executeTurn finally awaiting observers.onTurnEnd
-  activeTurnMsg,         \* Msgs \cup {NONE}: message currently running in executeTurn
-  promoting,             \* Msgs \cup {NONE}: promoting.get(key)
-  cancelPromoting,       \* SUBSET Msgs: in-flight steer items marked by stopTurn({ clearQueue: true })
-  steerPhase,            \* {"idle", "in_flight", "accepted", "rejected"}
-  msgStatus,             \* [Msgs -> {"new", "queued", "running", "done", "steered", "cancelled"}]
-  executedCount,         \* [Msgs -> Nat]: total engine executions (executeTurn + accepted steer)
-  doubleSettled,         \* BOOLEAN: true if a message got both cancelled and accepted/steered
-  observerOverlap        \* BOOLEAN: true if a turn started while previous onTurnEnd was pending
-
-vars == <<
-  queue, active, onTurnEndPending, activeTurnMsg, promoting, cancelPromoting,
-  steerPhase, msgStatus, executedCount, doubleSettled, observerOverlap
->>
+VARIABLES journal, uncertain, queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+          executedCount, doubleSettled, observerOverlap, native, engineReady, subscribed
+vars == <<journal, uncertain, queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+          executedCount, doubleSettled, observerOverlap, native, engineReady, subscribed>>
 
 InSeq(x, s) == \E i \in 1..Len(s) : s[i] = x
-
-RemoveFromSeq(x, s) ==
-  SelectSeq(s, LAMBDA e : e # x)
+Ending(status) == \E m \in Msgs : status[m] = "ending"
+Running == \E m \in Msgs : msgStatus[m] = "running"
 
 Init ==
+  /\ journal = <<>>
+  /\ uncertain = {}
   /\ queue = <<>>
   /\ active = FALSE
-  /\ onTurnEndPending = FALSE
-  /\ activeTurnMsg = NONE
   /\ promoting = NONE
   /\ cancelPromoting = {}
   /\ steerPhase = "idle"
@@ -49,187 +23,221 @@ Init ==
   /\ executedCount = [m \in Msgs |-> 0]
   /\ doubleSettled = FALSE
   /\ observerOverlap = FALSE
+  /\ native = "none"
+  /\ engineReady \in BOOLEAN
+  /\ subscribed = engineReady
 
-\* lifeline.ts sendTurn(req)
+BindEngine ==
+  /\ ~engineReady
+  /\ engineReady' = TRUE
+  /\ subscribed' = TRUE
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+                 executedCount, doubleSettled, observerOverlap, native>>
+
+NativeHeld == subscribed /\ native \in {"awake", "reserved"}
+Busy == active \/ NativeHeld
+
+EnterTurn(m, status) ==
+  /\ active' = TRUE
+  /\ msgStatus' = [status EXCEPT ![m] = "running"]
+  /\ executedCount' = [executedCount EXCEPT ![m] = @ + 1]
+  /\ observerOverlap' = (observerOverlap \/ Ending(status))
+
+DrainNext(q, status, foreground, background, held) ==
+  IF ~foreground /\ ~background /\ held = NONE /\ Len(q) > 0
+  THEN /\ queue' = Tail(q)
+       /\ EnterTurn(Head(q), status)
+  ELSE /\ active' = foreground
+       /\ queue' = q
+       /\ msgStatus' = status
+       /\ UNCHANGED <<executedCount, observerOverlap>>
+
 SendTurn(m) ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ engineReady
   /\ msgStatus[m] = "new"
-  /\ IF active \/ Len(queue) > 0
-     THEN \* enqueueTurn
-          /\ queue' = Append(queue, m)
+  /\ IF Busy \/ Len(queue) > 0
+     THEN /\ queue' = Append(queue, m)
           /\ msgStatus' = [msgStatus EXCEPT ![m] = "queued"]
-          /\ UNCHANGED <<active, onTurnEndPending, activeTurnMsg, promoting, cancelPromoting,
-                         steerPhase, executedCount, doubleSettled, observerOverlap>>
-     ELSE \* executeTurn
-          /\ active' = TRUE
-          /\ activeTurnMsg' = m
-          /\ msgStatus' = [msgStatus EXCEPT ![m] = "running"]
-          /\ executedCount' = [executedCount EXCEPT ![m] = @ + 1]
-          /\ observerOverlap' = (observerOverlap \/ onTurnEndPending)
-          /\ UNCHANGED <<queue, onTurnEndPending, promoting, cancelPromoting, steerPhase, doubleSettled>>
+          /\ UNCHANGED <<active, executedCount, observerOverlap>>
+     ELSE /\ queue' = queue
+          /\ EnterTurn(m, msgStatus)
+  /\ UNCHANGED <<promoting, cancelPromoting, steerPhase, doubleSettled, native>>
 
-\* lifeline.ts promoteQueuedToSteer(key, id) — starts awaiting steer()
 StartPromote(m) ==
-  /\ promoting = NONE
-  /\ steerPhase = "idle"
-  /\ active
-  /\ InSeq(m, queue)
-  /\ promoting' = m
-  /\ steerPhase' = "in_flight"
-  /\ UNCHANGED <<queue, active, onTurnEndPending, activeTurnMsg, cancelPromoting,
-                 msgStatus, executedCount, doubleSettled, observerOverlap>>
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ promoting = NONE /\ steerPhase = "idle" /\ Busy /\ InSeq(m, queue)
+  /\ promoting' = m /\ steerPhase' = "in_flight"
+  /\ UNCHANGED <<queue, active, cancelPromoting, msgStatus, executedCount,
+                 doubleSettled, observerOverlap, native>>
 
-\* engine accepts the in-flight steer (e.g., AGY/Mizar runs the prompt)
 EngineAcceptSteer ==
-  /\ promoting # NONE
-  /\ steerPhase = "in_flight"
-  /\ active
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ promoting # NONE /\ steerPhase = "in_flight" /\ Busy
   /\ steerPhase' = "accepted"
   /\ executedCount' = [executedCount EXCEPT ![promoting] = @ + 1]
-  /\ UNCHANGED <<queue, active, onTurnEndPending, activeTurnMsg, promoting, cancelPromoting,
-                 msgStatus, doubleSettled, observerOverlap>>
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, msgStatus,
+                 doubleSettled, observerOverlap, native>>
 
-\* engine rejects or fails the in-flight steer
 EngineRejectSteer ==
-  /\ promoting # NONE
-  /\ steerPhase = "in_flight"
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ promoting # NONE /\ steerPhase = "in_flight"
   /\ steerPhase' = "rejected"
-  /\ UNCHANGED <<queue, active, onTurnEndPending, activeTurnMsg, promoting, cancelPromoting,
-                 msgStatus, executedCount, doubleSettled, observerOverlap>>
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, msgStatus,
+                 executedCount, doubleSettled, observerOverlap, native>>
 
-\* lifeline.ts promoteQueuedToSteer finally block
+LoseSteerAck ==
+  /\ promoting # NONE /\ steerPhase \in {"accepted", "rejected"}
+  /\ steerPhase' = "unknown"
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, msgStatus,
+                 executedCount, doubleSettled, observerOverlap, native, engineReady, subscribed>>
+
 FinishPromote ==
-  /\ promoting # NONE
-  /\ steerPhase \in {"accepted", "rejected"}
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ promoting # NONE /\ steerPhase \in {"accepted", "rejected", "unknown"}
   /\ LET m == promoting
-         cancelOnReject == m \in cancelPromoting
-     IN
-     /\ cancelPromoting' = cancelPromoting \ {m}
-     /\ IF steerPhase = "accepted"
-        THEN IF InSeq(m, queue)
-             THEN /\ queue' = RemoveFromSeq(m, queue)
-                  /\ msgStatus' = [msgStatus EXCEPT ![m] = "steered"]
-                  /\ UNCHANGED doubleSettled
-             ELSE /\ UNCHANGED <<queue, msgStatus>>
-                  /\ doubleSettled' = TRUE
-        ELSE IF cancelOnReject
-             THEN IF InSeq(m, queue)
-                  THEN /\ queue' = RemoveFromSeq(m, queue)
-                       /\ msgStatus' = [msgStatus EXCEPT ![m] = "cancelled"]
-                       /\ UNCHANGED doubleSettled
-                  ELSE UNCHANGED <<queue, msgStatus, doubleSettled>>
-             ELSE UNCHANGED <<queue, msgStatus, doubleSettled>>
-  /\ promoting' = NONE
-  /\ steerPhase' = "idle"
-  /\ UNCHANGED <<active, onTurnEndPending, activeTurnMsg, executedCount, observerOverlap>>
+         accepted == steerPhase = "accepted"
+         lost == steerPhase = "unknown"
+         settle == InSeq(m, queue) /\ (accepted \/ lost \/ m \in cancelPromoting)
+         q == IF settle THEN SelectSeq(queue, LAMBDA e : e # m) ELSE queue
+         outcome == IF lost THEN "unknown" ELSE IF accepted THEN "steered" ELSE "cancelled"
+         status == IF settle THEN [msgStatus EXCEPT ![m] = outcome] ELSE msgStatus
+     IN /\ cancelPromoting' = cancelPromoting \ {m}
+        /\ doubleSettled' = (doubleSettled \/ (accepted /\ ~InSeq(m, queue)))
+        /\ DrainNext(q, status, active, NativeHeld, NONE)
+  /\ promoting' = NONE /\ steerPhase' = "idle"
+  /\ UNCHANGED native
 
-\* lifeline.ts removeQueued(key, id) — guards promoting === item
 RemoveQueued(m) ==
-  /\ InSeq(m, queue)
-  /\ promoting # m
-  /\ queue' = RemoveFromSeq(m, queue)
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ InSeq(m, queue) /\ promoting # m
+  /\ queue' = SelectSeq(queue, LAMBDA e : e # m)
   /\ msgStatus' = [msgStatus EXCEPT ![m] = "cancelled"]
-  /\ UNCHANGED <<active, onTurnEndPending, activeTurnMsg, promoting, cancelPromoting,
-                 steerPhase, executedCount, doubleSettled, observerOverlap>>
+  /\ UNCHANGED <<active, promoting, cancelPromoting, steerPhase,
+                 executedCount, doubleSettled, observerOverlap, native>>
 
-\* lifeline.ts stopTurn(key, { clearQueue: true })
-\* Retains promoting item in queue and marks it in cancelPromoting so it settles
-\* as "steered" if the engine accepted it or "cancelled" if rejected.
 StopTurnClearQueue ==
+  /\ UNCHANGED <<engineReady, subscribed>>
   /\ Len(queue) > 0
   /\ LET retained == SelectSeq(queue, LAMBDA e : e = promoting)
          cancelled(m) == InSeq(m, queue) /\ m # promoting
-     IN
-     /\ queue' = retained
-     /\ msgStatus' = [m \in Msgs |->
-          IF cancelled(m) THEN "cancelled" ELSE msgStatus[m]]
-     /\ cancelPromoting' =
-          IF promoting # NONE /\ InSeq(promoting, queue)
-          THEN cancelPromoting \cup {promoting}
-          ELSE cancelPromoting
-  /\ UNCHANGED <<active, onTurnEndPending, activeTurnMsg, promoting,
-                 steerPhase, executedCount, doubleSettled, observerOverlap>>
+     IN /\ queue' = retained
+        /\ msgStatus' = [m \in Msgs |-> IF cancelled(m) THEN "cancelled" ELSE msgStatus[m]]
+        /\ cancelPromoting' = IF promoting # NONE /\ InSeq(promoting, queue)
+                              THEN cancelPromoting \cup {promoting} ELSE cancelPromoting
+  /\ UNCHANGED <<active, promoting, steerPhase, executedCount, doubleSettled,
+                 observerOverlap, native>>
 
-\* lifeline.ts executeTurn finally enters observers.onTurnEnd while STILL holding activeLifelines
-TurnFinishEnterFinally ==
-  /\ active
-  /\ ~onTurnEndPending
-  /\ activeTurnMsg # NONE
-  /\ onTurnEndPending' = TRUE
-  /\ msgStatus' = [msgStatus EXCEPT ![activeTurnMsg] = "done"]
-  /\ activeTurnMsg' = NONE
+TurnFinishEnterFinally(m) ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ msgStatus[m] = "running"
+  /\ msgStatus' = [msgStatus EXCEPT ![m] = "ending"]
   /\ UNCHANGED <<queue, active, promoting, cancelPromoting, steerPhase,
+                 executedCount, doubleSettled, observerOverlap, native>>
+
+TurnFinishAfterObservers(m) ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ msgStatus[m] = "ending"
+  /\ DrainNext(queue, [msgStatus EXCEPT ![m] = "done"], FALSE, NativeHeld, promoting)
+  /\ UNCHANGED <<promoting, cancelPromoting, steerPhase, doubleSettled, native>>
+
+DeferNative ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ native = "none" /\ Running
+  /\ native' = "deferred"
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
                  executedCount, doubleSettled, observerOverlap>>
 
-\* lifeline.ts executeTurn finally releases activeLifelines AFTER observers.onTurnEnd finishes
-TurnFinishAfterObservers ==
-  /\ onTurnEndPending
-  /\ onTurnEndPending' = FALSE
-  /\ active' = FALSE
-  /\ UNCHANGED <<queue, activeTurnMsg, promoting, cancelPromoting, steerPhase,
-                 msgStatus, executedCount, doubleSettled, observerOverlap>>
+NativeWake ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ native \in {"deferred", "reserved"} /\ ~Running
+  /\ native' = "awake"
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+                 executedCount, doubleSettled, observerOverlap>>
 
-\* lifeline.ts drainPendingQueue shifts head and synchronously enters executeTurn
-DrainNext ==
-  /\ ~active
-  /\ ~onTurnEndPending
-  /\ promoting = NONE
-  /\ Len(queue) > 0
-  /\ LET m == Head(queue) IN
-     /\ queue' = Tail(queue)
-     /\ active' = TRUE
-     /\ activeTurnMsg' = m
-     /\ msgStatus' = [msgStatus EXCEPT ![m] = "running"]
-     /\ executedCount' = [executedCount EXCEPT ![m] = @ + 1]
-  /\ UNCHANGED <<onTurnEndPending, promoting, cancelPromoting, steerPhase, doubleSettled, observerOverlap>>
+NativeReserve ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ native \in {"deferred", "awake"} /\ ~Running
+  /\ native' = "reserved"
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+                 executedCount, doubleSettled, observerOverlap>>
 
-\* Normal completion: every message settled and no background work remains.
-\* Keeping TLC deadlock checking enabled ensures any stuck queue or promote loop is caught.
+NativeSleep ==
+  /\ UNCHANGED <<engineReady, subscribed>>
+  /\ native \in {"awake", "reserved"}
+  /\ native' = "slept"
+  /\ IF NativeHeld
+     THEN DrainNext(queue, msgStatus, active, FALSE, promoting)
+     ELSE UNCHANGED <<queue, active, msgStatus, executedCount, observerOverlap>>
+  /\ UNCHANGED <<promoting, cancelPromoting, steerPhase, doubleSettled>>
+
 Quiescent ==
-  /\ ~active
-  /\ ~onTurnEndPending
-  /\ promoting = NONE
-  /\ cancelPromoting = {}
-  /\ steerPhase = "idle"
+  /\ ~active /\ ~Ending(msgStatus) /\ native \in {"none", "slept"}
+  /\ promoting = NONE /\ cancelPromoting = {} /\ steerPhase = "idle"
   /\ Len(queue) = 0
-  /\ \A m \in Msgs : msgStatus[m] \in {"done", "steered", "cancelled"}
+  /\ \A m \in Msgs : msgStatus[m] \in {"done", "steered", "cancelled", "failed", "unknown", "interrupted"}
   /\ UNCHANGED vars
 
-Next ==
+Live ==
   \/ \E m \in Msgs : SendTurn(m)
   \/ \E m \in Msgs : StartPromote(m)
-  \/ EngineAcceptSteer
-  \/ EngineRejectSteer
-  \/ FinishPromote
+  \/ EngineAcceptSteer \/ EngineRejectSteer \/ LoseSteerAck \/ FinishPromote
   \/ \E m \in Msgs : RemoveQueued(m)
   \/ StopTurnClearQueue
-  \/ TurnFinishEnterFinally
-  \/ TurnFinishAfterObservers
-  \/ DrainNext
-  \/ Quiescent
+  \/ \E m \in Msgs : TurnFinishEnterFinally(m)
+  \/ \E m \in Msgs : TurnFinishAfterObservers(m)
+  \/ BindEngine \/ DeferNative \/ NativeWake \/ NativeReserve \/ NativeSleep \/ Quiescent
+
+Outstanding(status) == status \in {"queued", "running", "ending"}
+
+Persist ==
+  LET incoming == {m \in Msgs : msgStatus[m] = "new" /\ msgStatus'[m] = "queued"}
+      rows == IF incoming = {} THEN journal ELSE Append(journal, CHOOSE m \in incoming : TRUE)
+      lost == IF steerPhase' = "unknown" THEN {promoting'} ELSE {}
+  IN /\ journal' = SelectSeq(rows, LAMBDA m : Outstanding(msgStatus'[m]))
+     /\ uncertain' = uncertain \cup lost
+
+Recover(finished) ==
+  /\ engineReady /\ (Busy \/ Len(journal) > 0)
+  /\ LET claimed == {m \in Msgs : InSeq(m, journal) /\ m \notin finished /\ (m = promoting \/ msgStatus[m] # "queued")}
+         pending == {m \in Msgs : InSeq(m, journal) /\ m \notin (claimed \cup finished)}
+     IN \E denied \in SUBSET pending :
+          LET recovered == SelectSeq(journal, LAMBDA m : m \in pending \ denied)
+              status == [m \in Msgs |-> CASE m \in finished -> "done"
+                                          [] m \in claimed -> "unknown"
+                                          [] m \in denied -> "failed"
+                                          [] m \in pending -> "queued"
+                                          [] Outstanding(msgStatus[m]) -> "interrupted"
+                                          [] OTHER -> msgStatus[m]]
+          IN /\ journal' = recovered
+             /\ uncertain' = uncertain \cup claimed
+             /\ DrainNext(recovered, status, FALSE, FALSE, NONE)
+  /\ native' = "none" /\ promoting' = NONE /\ steerPhase' = "idle"
+  /\ cancelPromoting' = {}
+  /\ UNCHANGED <<engineReady, subscribed, doubleSettled>>
+
+Restart == Recover({})
+
+GracefulRestart ==
+  /\ Ending(msgStatus) /\ promoting = NONE /\ ~NativeHeld
+  /\ Recover({m \in Msgs : msgStatus[m] = "ending"})
+
+Next == (Live /\ Persist) \/ Restart \/ GracefulRestart
+
+DurableOrder ==
+  /\ queue = SelectSeq(journal, LAMBDA m : msgStatus[m] = "queued")
+  /\ \A i \in 1..Len(journal) : msgStatus[journal[i]] \in {"running", "ending"} => i = 1
+NoBlindRetry == \A m \in uncertain :
+  msgStatus[m] = "unknown" \/ (m = promoting /\ steerPhase = "unknown")
 
 Spec == Init /\ [][Next]_vars
-
-\* ---- Safety Invariants ----
-
-\* Every message settled as "queued" must actually remain in queue; no message vanishes silently.
-NoSilentDrop ==
-  \A m \in Msgs :
-    (msgStatus[m] = "queued") <=> InSeq(m, queue)
-
-\* No message is executed more than once by the engine.
-AtMostOnceExecution ==
-  \A m \in Msgs : executedCount[m] <= 1
-
-\* A message reported as cancelled to the caller must never have been executed by the engine.
-NoExecuteAfterCancel ==
-  \A m \in Msgs : msgStatus[m] = "cancelled" => executedCount[m] = 0
-
-\* A single queued item must never receive conflicting cancelled and accepted/steered outcomes.
-AtMostOneOutcome ==
-  ~doubleSettled
-
-\* A new turn must not start while the previous turn's onTurnEnd observers are still running.
-NoTurnOverlap ==
-  ~observerOverlap
-
+NoSilentDrop == \A m \in Msgs : (msgStatus[m] = "queued") <=> InSeq(m, queue)
+AtMostOnceExecution == \A m \in Msgs : executedCount[m] <= 1
+NoExecuteAfterCancel == \A m \in Msgs : msgStatus[m] = "cancelled" => executedCount[m] = 0
+AtMostOneOutcome == ~doubleSettled
+NoTurnOverlap == ~observerOverlap
+NoStartWhileNativeBusy == ~(Running /\ native = "awake")
+SubscriptionReady == engineReady => subscribed
+NoStartWhileReserved == ~(Running /\ native = "reserved")
+QueueHasOwner == Len(queue) > 0 => (Busy \/ promoting # NONE)
 ====

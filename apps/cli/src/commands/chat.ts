@@ -45,6 +45,26 @@ import {
 
 const CHANNEL_TYPE_DIRECT = 1 as Universal.Channel.Type;
 
+function steerFailureMessage(reason?: string): string {
+  const code = reason ?? "unknown";
+  switch (code) {
+    case "idle":
+      return `No active turn is running (reason: ${code}).`;
+    case "unsupported":
+      return `This session does not support steering (reason: ${code}).`;
+    case "attachments":
+      return `This session does not support steering with attachments (reason: ${code}).`;
+    case "in_progress":
+      return `Steering is already in progress (reason: ${code}).`;
+    case "rejected":
+      return `Steering was rejected (reason: ${code}).`;
+    case "injection_failed":
+      return `Steer result unknown (reason: ${code}): 结果未知，勿重复发送。`;
+    default:
+      return `Steering failed (reason: ${code}).`;
+  }
+}
+
 // ── Standalone CliBot (used when no daemon is running or `--mock` / `--standalone`) ──
 
 export class CliBot extends Bot<any, Record<string, never>> implements StreamCapableBot {
@@ -289,17 +309,25 @@ export async function runAttachedChat(
       } else if (line.startsWith("/steer ")) {
         const text = line.slice("/steer ".length).trim();
         const { data } = await requestUnixJson<{
+          ok?: boolean;
           accepted?: boolean;
+          reason?: string;
           messageId?: string;
+          error?: string;
         }>(socketPath, "POST", "/steer", {
           ...(botRef ? { bot: botRef } : {}),
           text,
         });
-        console.log(
-          data.accepted
-            ? `Steered message into active turn${data.messageId ? ` (#${data.messageId.slice(0, 8)})` : ""}.`
-            : "No active turn right now.",
-        );
+        if (data.accepted === true) {
+          console.log(
+            `Steered message into active turn${data.messageId ? ` (#${data.messageId.slice(0, 8)})` : ""}.`,
+          );
+        } else if (data.ok === false && !data.reason) {
+          console.log(`Error: ${data.error ?? "Failed to steer"}`);
+        } else {
+          const reason = data.reason ?? "unknown";
+          console.log(`Steer failed (reason=${reason}): ${steerFailureMessage(reason)}`);
+        }
       } else {
         const extracted = extractInlineImages(line);
         const allImages = [...stagedImages, ...extracted.images].slice(

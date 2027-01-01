@@ -7,6 +7,7 @@ function roomFromRow(r: Record<string, unknown>): FederatedRoomRecord {
     id: String(r.id),
     name: String(r.name),
     anchorHost: "control-plane",
+    steward: typeof r.steward === "string" ? r.steward : null,
     members: JSON.parse(String(r.members_json || "[]")) as string[],
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
@@ -15,30 +16,25 @@ function roomFromRow(r: Record<string, unknown>): FederatedRoomRecord {
 
 export function listRooms(db: DatabaseSync): FederatedRoomRecord[] {
   const rows = db
-    .prepare(`SELECT id, name, members_json, created_at, updated_at FROM cp_rooms ORDER BY updated_at DESC`)
+    .prepare(`SELECT id, name, members_json, steward, created_at, updated_at FROM cp_rooms ORDER BY updated_at DESC`)
     .all() as Array<Record<string, unknown>>;
   return rows.map(roomFromRow);
 }
 
 export function getRoom(db: DatabaseSync, roomId: string): FederatedRoomRecord | null {
   const r = db
-    .prepare(`SELECT id, name, members_json, created_at, updated_at FROM cp_rooms WHERE id = ?`)
+    .prepare(`SELECT id, name, members_json, steward, created_at, updated_at FROM cp_rooms WHERE id = ?`)
     .get(roomId) as Record<string, unknown> | undefined;
   return r ? roomFromRow(r) : null;
 }
 
-export function createRoom(db: DatabaseSync, opts: { name: string; members: string[] }): FederatedRoomRecord {
-  const name = String(opts.name || "").trim();
-  if (!name) throw new Error("Room name is required");
-  const members = Array.from(
-    new Set((opts.members || []).map((m) => String(m || "").trim()).filter((m) => m.includes("@"))),
-  );
+export function createRoom(db: DatabaseSync, { name, members, steward }: Pick<FederatedRoomRecord, "name" | "members" | "steward">): FederatedRoomRecord {
   const id = `room-${randomUUID().slice(0, 8)}`;
   const now = Date.now();
   db
-    .prepare(`INSERT INTO cp_rooms (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
-    .run(id, name, JSON.stringify(members), now, now);
-  return { id, name, anchorHost: "control-plane", members, createdAt: now, updatedAt: now };
+    .prepare(`INSERT INTO cp_rooms (id, name, members_json, steward, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(id, name, JSON.stringify(members), steward, now, now);
+  return { id, name, anchorHost: "control-plane", members, steward, createdAt: now, updatedAt: now };
 }
 
 export function deleteRoom(db: DatabaseSync, roomId: string): boolean {

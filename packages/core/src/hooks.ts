@@ -17,25 +17,66 @@ import {
  */
 export type BotHookTier = "chief" | "bot";
 
-export interface ResolveHookContext {
+export interface ChiefAppointment {
+  activeButlerAddress?: string;
+  activeButlerUuid?: string;
+  butlerEpoch?: number;
+}
+
+export interface ResolveHookContext extends ChiefAppointment {
   botId: string;
   botName?: string;
   hostId: string;
   engine: MegrezBotEngine;
   cwd: string;
   explicitTier?: BotHookTier;
-  activeButlerAddress?: string;
+  botUuid?: string;
   isMainBot?: boolean;
 }
 
+export function resolveChiefAddress(activeButlerAddress?: string): string | undefined {
+  const clean = activeButlerAddress?.trim();
+  return clean || undefined;
+}
+
+export function hasValidChiefAppointment(appointment: ChiefAppointment): boolean {
+  const address = resolveChiefAddress(appointment.activeButlerAddress);
+  const uuid = appointment.activeButlerUuid?.trim() ?? "";
+  const epoch = appointment.butlerEpoch;
+  return Boolean(
+    address &&
+      uuid &&
+      typeof epoch === "number" &&
+      Number.isInteger(epoch) &&
+      epoch > 0,
+  );
+}
+
+export function isAppointedChief(
+  botAddress: string,
+  botUuid: string | undefined,
+  appointment: ChiefAppointment,
+): boolean {
+  if (!hasValidChiefAppointment(appointment)) return false;
+  const appointeeAddress = resolveChiefAddress(appointment.activeButlerAddress);
+  const appointeeUuid = appointment.activeButlerUuid?.trim().toLowerCase() ?? "";
+  const localUuid = botUuid?.trim().toLowerCase() ?? "";
+  if (!appointeeAddress || !appointeeUuid || !localUuid) return false;
+  return (
+    botAddress.trim().toLowerCase() === appointeeAddress.toLowerCase() &&
+    localUuid === appointeeUuid
+  );
+}
+
+export function resolveDisplayedChief(appointment: ChiefAppointment): string | undefined {
+  if (!hasValidChiefAppointment(appointment)) return undefined;
+  return resolveChiefAddress(appointment.activeButlerAddress);
+}
+
 export function resolveBotHookTier(ctx: ResolveHookContext): BotHookTier {
-  if (ctx.explicitTier) return ctx.explicitTier;
+  if (ctx.isMainBot !== true) return "bot";
   const address = `${ctx.botId}@${ctx.hostId}`;
-  if (ctx.activeButlerAddress) {
-    return address === ctx.activeButlerAddress ? "chief" : "bot";
-  }
-  if (ctx.isMainBot) return "chief";
-  return "bot";
+  return isAppointedChief(address, ctx.botUuid, ctx) ? "chief" : "bot";
 }
 
 function readOptionalText(filePath: string): string | null {
@@ -76,7 +117,8 @@ export function renderRoleSessionHook(ctx: ResolveHookContext): {
 } {
   const tier = resolveBotHookTier(ctx);
   const address = `${ctx.botId}@${ctx.hostId}`;
-  const chiefAddr = ctx.activeButlerAddress || "chief@primary";
+  const chiefAddr = resolveDisplayedChief(ctx);
+  const chiefLabel = chiefAddr ?? "vacant";
 
   const custom = loadHookOverride({
     botId: ctx.botId,
@@ -111,9 +153,11 @@ export function renderRoleSessionHook(ctx: ResolveHookContext): {
     tier,
     text: [
       '<session_hook tier="bot">',
-      `Identity Anchor: address=${address} | role=autonomous_bot | engine=${ctx.engine} | cwd=${ctx.cwd} | chief=${chiefAddr}`,
+      `Identity Anchor: address=${address} | role=autonomous_bot | engine=${ctx.engine} | cwd=${ctx.cwd} | chief=${chiefLabel}`,
       `- ${engineNote}`,
-      `- You are an autonomous tentacle Bot owning your bound workspace and host domain. Read \`megrez-hc\` on demand before spawning child terminals/workers via \`hc\`, and \`megrez-collab\` when coordinating with peers or reporting to \`${chiefAddr}\`. Do not alter cluster topology unless explicitly instructed by the owner.`,
+      chiefAddr
+        ? `- You are an autonomous tentacle Bot owning your bound workspace and host domain. Read \`megrez-hc\` on demand before spawning child terminals/workers via \`hc\`, and \`megrez-collab\` when coordinating with peers or reporting to \`${chiefAddr}\`. Do not alter cluster topology unless explicitly instructed by the owner.`
+        : "- You are an autonomous tentacle Bot owning your bound workspace and host domain. Read `megrez-hc` on demand before spawning child terminals/workers via `hc`, and `megrez-collab` when coordinating with peers. No Chief is currently appointed; do not report to or assume any Chief. Do not alter cluster topology unless explicitly instructed by the owner.",
       "</session_hook>",
     ].join("\n"),
   };

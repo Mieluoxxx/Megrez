@@ -14,6 +14,10 @@ export interface EngineCapabilities {
   dynamicPrompt: boolean;
   nativeHandoff: boolean;
   idleUnload: boolean;
+  stewardSwitch: boolean;
+  toolDiscovery: boolean;
+  hostLlm: boolean;
+  externalMcp: boolean;
 }
 
 export interface SessionSetup {
@@ -54,12 +58,14 @@ export interface InboxResult {
 export interface EngineEvents {
   activity(sessionId: string, usage?: TokenUsage): void;
   sealed(sessionId: string, title?: string | null, summary?: string | null): void;
-  wake(key: string, botId?: string): void;
-  sleep(key: string, sessionId: string, canResume: boolean): void;
+  wake(sessionId: string): void;
+  sleep(sessionId: string, canResume: boolean): void;
 }
 
 export interface EngineSubscription {
   busy(sessionId: string): boolean;
+  running(sessionId: string): boolean;
+  holdsTurn(sessionId: string): boolean;
   dispose(): void;
 }
 

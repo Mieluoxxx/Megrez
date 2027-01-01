@@ -112,12 +112,20 @@ export function decideOutboundModality(opts: {
   smartMaxChars: number;
   readAloudMaxChars: number;
   smartVoiceRatio: number;
+  contentTypes?: string[];
   randomValue?: number;
 }): OutboundVoiceDecision {
   const { mode, inboundIntent, replyText, usedTools } = opts;
 
   if (mode === "off" || (opts.ownerOnly && !opts.isOwner)) {
     return { action: "send_text", reason: "disabled_or_not_owner" };
+  }
+
+  if (
+    opts.contentTypes?.includes("x_tweet") &&
+    inboundIntent !== "MUST_VOICE"
+  ) {
+    return { action: "send_text", reason: "structured_content:x_tweet" };
   }
 
   // 1. If the LLM already explicitly called `speak_voice` during this turn:

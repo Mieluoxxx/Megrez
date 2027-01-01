@@ -1,8 +1,8 @@
 import type { Context } from "cordis";
 import type { MegrezBotConfig } from "../config.js";
-import { formatProviderModel, normalizeProviderModel } from "../team.js";
+import { formatProviderModel } from "../team.js";
 import { listBotModels, modelDefaults, pickModel } from "./models.js";
-import { parseReasoningEffort, VALID_REASONING_EFFORTS, type ModelSelection } from "./values.js";
+import { canonicalModelSelection, parseReasoningEffort, VALID_REASONING_EFFORTS, type ModelSelection } from "./values.js";
 
 export interface ConfigPatch {
   model?: ModelSelection | null;
@@ -30,14 +30,14 @@ export async function configureBot(
   const defaults = await modelDefaults(ctx, bot);
   let selection = ctx.lifeline.getModelSelection(key) ?? null;
   if (patch.model !== undefined) {
-    const { provider, model } = normalizeProviderModel(patch.model?.provider, patch.model?.model);
-    if (bot.engine === "agy") selection = model ? { provider: "agy", model } : null;
-    else selection = provider || model ? { provider, model } : null;
+    const canonical = canonicalModelSelection(patch.model ?? {});
+    if (bot.engine === "agy") selection = canonical.model ? { provider: "agy", model: canonical.model } : null;
+    else selection = canonical.provider || canonical.model ? canonical : null;
   }
-  const effective = normalizeProviderModel(
-    bot.engine === "agy" ? "agy" : selection?.provider ?? defaults.provider,
-    selection?.model ?? defaults.model,
-  );
+  const effective = canonicalModelSelection({
+    provider: bot.engine === "agy" ? "agy" : selection?.provider ?? defaults.provider,
+    model: selection?.model ?? defaults.model,
+  });
   const level = patch.effort?.trim().toLowerCase();
   const reset = patch.effort === null || level === "reset" || level === "default";
   const validLevels = patch.effort === undefined ? [] : await effortLevels(ctx, bot, effective);

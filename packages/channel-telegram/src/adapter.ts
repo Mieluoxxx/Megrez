@@ -132,6 +132,7 @@ export class MegrezTelegramBot
   }
 
   [MEGREZ_TURN_SINK](session: Session): TurnSink {
+    this.assertConnected();
     const { chatId, threadId } = parseTelegramChannelId(session.channelId ?? "");
     const replyToId = session.messageId
       ? Number.parseInt(session.messageId, 10)
@@ -144,6 +145,7 @@ export class MegrezTelegramBot
       editIntervalMs: this.config.streamEditIntervalMs ?? 700,
       showToolStatus: this.config.showToolStatus !== false,
       onLog: this.config.onLog,
+      assertConnected: () => this.assertConnected(),
     });
 
     return {
@@ -157,10 +159,7 @@ export class MegrezTelegramBot
       onError: (msg) => {
         void responder.sendError(msg);
       },
-      finish: async (finalText) => {
-        await responder.finish(finalText);
-        return true;
-      },
+      finish: async (finalText) => await responder.finish(finalText),
       abort: async (reason) => {
         if (reason) await responder.sendError(reason);
       },
@@ -190,6 +189,7 @@ export class MegrezTelegramBot
 
     this.grammy.catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
+      this.offline();
       logger.error(`[telegram] polling error: ${msg}`);
       this.healthReporter?.error(msg);
     });
@@ -314,6 +314,13 @@ export class MegrezTelegramBot
         ...(quote ? { quote } : {}),
       },
     });
+    if (this.config.defaultBot?.trim()) {
+      session.megrezDefaultBot = this.config.defaultBot.trim();
+    }
+    session.megrezGroupPolicy = this.config.groupPolicy ?? "mention";
+    if (threadId !== undefined) {
+      session.threadId = String(threadId);
+    }
 
     this.dispatch(session);
   }
@@ -322,6 +329,7 @@ export class MegrezTelegramBot
     channelId: string,
     content: Fragment,
   ): Promise<string[]> {
+    this.assertConnected();
     const elements = h.normalize(content);
     if (elements.length === 0) return [];
 

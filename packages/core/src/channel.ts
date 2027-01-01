@@ -109,6 +109,38 @@ export interface StrippedContent {
   prefix: string | null;
 }
 
+export interface ReplyAddress {
+  platform: string;
+  accountId: string;
+  channelId: string;
+  threadId?: string;
+  userId?: string;
+  messageId?: string;
+}
+
+export interface TurnSignal {
+  action: "wake" | "suppress" | "reject";
+  reason: string;
+  bypassMention?: boolean;
+  botId?: string;
+  ambient?: Array<{ id: string; sender: string; line: string }>;
+  recentGroupLines?: string[];
+}
+
+export interface TurnSignalState {
+  rejected: boolean;
+  suppressed: boolean;
+  wake?: TurnSignal;
+}
+
+export function accountRoomId(
+  platform: string,
+  accountId: string,
+  channelId: string,
+): string {
+  return `${platform}:${accountId}:${channelId}`;
+}
+
 export interface SessionArgv {
   command?: Command;
   name?: string;
@@ -118,7 +150,6 @@ export interface SessionArgv {
 
 export interface CommandArgv {
   session?: Session;
-  options: Record<string, unknown>;
   args: string[];
   source: string;
 }
@@ -186,13 +217,7 @@ export class Command {
     return this;
   }
 
-  usage(_text: string): this {
-    return this;
-  }
 
-  option(_name: string, _desc?: string): this {
-    return this;
-  }
 
   action(fn: CommandAction): this {
     this.handler = fn;
@@ -244,7 +269,7 @@ export class Command {
   async invoke(session: Session, args: string[], source: string): Promise<Fragment | void> {
     if (!this.handler) return;
     return await this.handler(
-      { session, options: {}, args, source },
+      { session, args, source },
       ...args,
     );
   }
@@ -457,6 +482,7 @@ export class ChannelRuntime {
     const commandStep: Middleware = async (sess, next) => {
       const argv = sess.argv;
       if (argv?.command) {
+        if (sess.evaluateTurnSignals().rejected) return;
         const result = await argv.command.invoke(sess, argv.args, argv.source);
         if (result !== undefined && result !== null && result !== "") {
           await sess.send(result);
@@ -528,6 +554,12 @@ export class Session {
   stripped?: StrippedContent;
   argv?: SessionArgv;
   locales?: string[];
+  megrezGroupPolicy?: "mention" | "always";
+  megrezDefaultBot?: string;
+  verifiedOwner = false;
+  threadId?: string;
+  readonly turnSignals: TurnSignal[] = [];
+  private turnPolicyGate?: () => boolean;
 
   constructor(bot: Bot, event: Universal.Event = {}) {
     this.bot = bot;
@@ -556,6 +588,50 @@ export class Session {
       id: event.user?.id ?? this.userId,
     };
     this.quote = event.message?.quote;
+    const threadRaw = (event as { threadId?: unknown }).threadId;
+    this.threadId =
+      threadRaw === undefined || threadRaw === null || threadRaw === ""
+        ? undefined
+        : String(threadRaw);
+  }
+
+  signalTurn(signal: TurnSignal): void {
+    this.turnSignals.push(signal);
+  }
+
+  setTurnPolicyGate(gate: () => boolean): void {
+    this.turnPolicyGate = gate;
+  }
+
+  runTurnPolicyGate(): boolean {
+    return this.turnPolicyGate ? this.turnPolicyGate() : true;
+  }
+
+  evaluateTurnSignals(): TurnSignalState {
+    let rejected = false;
+    let suppressed = false;
+    let wake: TurnSignal | undefined;
+    for (const signal of this.turnSignals) {
+      if (signal.action === "reject") rejected = true;
+      else if (signal.action === "suppress") suppressed = true;
+      else if (!wake) wake = signal;
+    }
+    return {
+      rejected,
+      suppressed,
+      ...(wake && !rejected && !suppressed ? { wake } : {}),
+    };
+  }
+
+  get replyAddress(): ReplyAddress {
+    return {
+      platform: this.platform,
+      accountId: this.selfId,
+      channelId: this.channelId,
+      ...(this.threadId ? { threadId: this.threadId } : {}),
+      ...(this.userId ? { userId: this.userId } : {}),
+      ...(this.messageId ? { messageId: this.messageId } : {}),
+    };
   }
 
   async send(fragment: Fragment, options?: Universal.SendOptions): Promise<string[]> {
@@ -567,9 +643,7 @@ export class Session {
     );
   }
 
-  async sendQueued(fragment: Fragment): Promise<string[]> {
-    return await this.send(fragment);
-  }
+
 
   async execute(cmdline: string): Promise<Fragment | void> {
     const rt = getChannelRuntime(this.ctx);
@@ -604,7 +678,20 @@ export class Bot<C extends Context = Context, T = any> {
     });
   }
 
+  get isConnected(): boolean {
+    return this.isActive && this.status === Universal.Status.ONLINE;
+  }
+
+  protected assertConnected(): void {
+    if (!this.isConnected) {
+      throw new Error(
+        `Channel bot ${this.platform}:${this.selfId} is offline or disposed.`,
+      );
+    }
+  }
+
   online(): void {
+    if (!this.isActive) return;
     this.status = Universal.Status.ONLINE;
   }
 
@@ -651,7 +738,8 @@ export class Bot<C extends Context = Context, T = any> {
     _guildId?: string,
     _options?: Universal.SendOptions,
   ): Promise<string[]> {
-    return [];
+    this.assertConnected();
+    throw new Error(`sendMessage is not implemented on platform "${this.platform}"`);
   }
 
   async sendPrivateMessage(

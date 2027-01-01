@@ -15,8 +15,14 @@ export interface ActiveSessionMeta {
   isOwner?: boolean;
   allowHostToolsInGroup?: boolean;
   delegatedWorkId?: string;
+  delegatedAttemptId?: string;
+  delegationRole?: "executor" | "responder";
+  accountId?: string;
+  verifyMode?: boolean;
+  delegationDepth?: number;
   scheduleId?: string;
   scheduleRunId?: number;
+  chiefAuthority?: { uuid: string; epoch: number };
 }
 
 export class SessionContext {

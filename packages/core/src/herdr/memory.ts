@@ -1,3 +1,4 @@
+import { channelScope } from "../group-memory/store.js";
 import type { Context } from "cordis";
 
 export function dispatchMemoryRpc(
@@ -19,6 +20,14 @@ export function dispatchMemoryRpc(
   }
   const actor = "owner@ui";
   switch (method) {
+    case "memory.groups": {
+      const groups = memory.index.groups;
+      const channels = groups.channels(botId);
+      const channel = String(params.channel ?? channels[0] ?? "");
+      if (!channel) return { channels, channel, topics: [], decisions: [] };
+      if (!channels.includes(channel)) throw new Error("Unknown channel");
+      return { channels, channel, ...groups.manage(channelScope(botId, channel), params) };
+    }
     case "memory.forget":
     case "memory.pin": {
       const scope = params.scope === "global" ? "team" : "bot";

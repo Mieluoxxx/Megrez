@@ -4,14 +4,37 @@ import type { Context } from "cordis";
 
 import { TtlCache } from "./cache.js";
 
+export interface GitHubAccessPolicy {
+  enabled: boolean;
+  token: string;
+  authSource: "config" | "env" | "gh-cli" | "anonymous";
+  useGhCliToken: boolean;
+  allowPrivateRepos: boolean;
+}
+
 export interface GitHubToolOptions {
   token?: string;
-  /** Fall back to `gh auth token` when no explicit token/env is set (default true) */
   useGhCliToken?: boolean;
-  /** Allow inspecting private repos accessible by the token (default false for group safety) */
   allowPrivateRepos?: boolean;
+  policy?: GitHubAccessPolicy;
   cacheTtlMs?: number;
   timeoutMs?: number;
+}
+
+export function createGitHubAccessPolicy(
+  opts: GitHubToolOptions & { enabled?: boolean } = {},
+): GitHubAccessPolicy {
+  const enabled = opts.enabled !== false;
+  const auth = enabled
+    ? resolveGitHubAuth(opts)
+    : { token: "", source: "anonymous" as const };
+  return {
+    enabled,
+    token: auth.token,
+    authSource: auth.source,
+    useGhCliToken: opts.useGhCliToken !== false,
+    allowPrivateRepos: Boolean(opts.allowPrivateRepos),
+  };
 }
 
 interface ParsedGitHubTarget {
@@ -167,6 +190,7 @@ export function resolveGitHubAuth(opts: GitHubToolOptions = {}): {
 export interface GitHubClient {
   authSource: "config" | "env" | "gh-cli" | "anonymous";
   allowPrivateRepos: boolean;
+  policy: GitHubAccessPolicy;
   cache: TtlCache<string>;
   ghFetch: (
     url: string,
@@ -202,10 +226,7 @@ export function createGitHubClient(opts: GitHubToolOptions = {}): GitHubClient {
   const cache = new TtlCache<string>(opts.cacheTtlMs ?? 20 * 60 * 1000, 200);
   const publicRepoCache = new TtlCache<boolean>(30 * 60 * 1000, 300);
   const timeoutMs = Math.max(3_000, opts.timeoutMs ?? 12_000);
-  const allowPrivateRepos = Boolean(opts.allowPrivateRepos);
-  const initialAuth = resolveGitHubAuth(opts);
-  // Cache resolved token once at registration (avoid blocking event loop with repeated execFileSync)
-  const cachedToken = initialAuth.token;
+  const policy = opts.policy ?? createGitHubAccessPolicy(opts);
 
   const buildHeaders = (accept = "application/vnd.github+json") => {
     const headers: Record<string, string> = {
@@ -213,8 +234,8 @@ export function createGitHubClient(opts: GitHubToolOptions = {}): GitHubClient {
       "user-agent": "Megrez-WebResearch/0.1",
       "x-github-api-version": "2022-11-28",
     };
-    if (cachedToken) {
-      headers.authorization = `Bearer ${cachedToken}`;
+    if (policy.token) {
+      headers.authorization = `Bearer ${policy.token}`;
     }
     return headers;
   };
@@ -276,13 +297,13 @@ export function createGitHubClient(opts: GitHubToolOptions = {}): GitHubClient {
   const ensurePublicRepo = async (
     slug: string,
   ): Promise<{ allowed: boolean; error?: string; repoData?: Record<string, unknown> }> => {
-    if (allowPrivateRepos) return { allowed: true };
+    if (policy.allowPrivateRepos) return { allowed: true };
     const cached = publicRepoCache.get(slug);
     if (cached === true) return { allowed: true };
     if (cached === false) {
       return {
         allowed: false,
-        error: "Access denied: private repositories are blocked by github_inspect.",
+        error: "Access denied: private repositories are blocked by GitHub access policy.",
       };
     }
     const [owner, repo] = slug.split("/");
@@ -299,7 +320,7 @@ export function createGitHubClient(opts: GitHubToolOptions = {}): GitHubClient {
     if (!isPublic) {
       return {
         allowed: false,
-        error: "Access denied: private repositories are blocked by github_inspect.",
+        error: "Access denied: private repositories are blocked by GitHub access policy.",
       };
     }
     return { allowed: true, repoData: r };
@@ -361,8 +382,9 @@ export function createGitHubClient(opts: GitHubToolOptions = {}): GitHubClient {
   };
 
   return {
-    authSource: initialAuth.source,
-    allowPrivateRepos,
+    authSource: policy.authSource,
+    allowPrivateRepos: policy.allowPrivateRepos,
+    policy,
     cache,
     ghFetch,
     formatApiError,
@@ -380,11 +402,11 @@ export async function registerGitHubTool(
   const client = createGitHubClient(opts);
   const {
     authSource,
-    allowPrivateRepos,
     cache,
     ghFetch,
     formatApiError,
     ensurePublicRepo,
+    policy,
   } = client;
 
   await ctx.agentTools.registerTool(
@@ -449,6 +471,9 @@ export async function registerGitHubTool(
         required: ["action"],
       },
       execute: async (args) => {
+        if (!policy.enabled) {
+          return { text: "GitHub access is disabled by policy.", isError: true };
+        }
         const action = String(args.action ?? "").trim();
         const rawRepo = typeof args.repo === "string" ? args.repo.trim() : "";
         const parsed = rawRepo ? parseGitHubTarget(rawRepo) : null;
@@ -466,10 +491,10 @@ export async function registerGitHubTool(
             if (!query) {
               return { text: "Missing `query` for search_repos.", isError: true };
             }
-            if (!allowPrivateRepos) assertPublicSearchQuery(query);
+            if (!policy.allowPrivateRepos) assertPublicSearchQuery(query);
             const limit = Math.min(Math.max(Number(args.limit) || 6, 1), 10);
             const sortParam = sort === "best" ? "" : `&sort=${encodeURIComponent(sort)}`;
-            const safeQuery = allowPrivateRepos ? query : `(${query}) is:public`;
+            const safeQuery = policy.allowPrivateRepos ? query : `(${query}) is:public`;
             const cacheKey = `search_repos:${safeQuery}:${sort}:${limit}`;
             const cached = cache.get(cacheKey);
             if (cached) return { text: cached };
@@ -481,7 +506,7 @@ export async function registerGitHubTool(
             }
             const data = asObj(JSON.parse(res.text));
             const rawItems = Array.isArray(data.items) ? data.items : [];
-            const items = allowPrivateRepos
+            const items = policy.allowPrivateRepos
               ? rawItems
               : rawItems.filter((raw) => asObj(raw).private !== true);
             if (items.length === 0) {
@@ -508,7 +533,7 @@ export async function registerGitHubTool(
             if (!query) {
               return { text: "Missing `query` for search_code.", isError: true };
             }
-            if (!allowPrivateRepos) {
+            if (!policy.allowPrivateRepos) {
               assertPublicSearchQuery(query);
               // Validate any inline `repo:owner/name` qualifier in query to prevent private-repo oracle
               for (const m of query.matchAll(/\brepo:([^\s]+)/gi)) {
@@ -543,7 +568,7 @@ export async function registerGitHubTool(
             }
             const data = asObj(JSON.parse(res.text));
             const rawItems = Array.isArray(data.items) ? data.items : [];
-            const items = allowPrivateRepos
+            const items = policy.allowPrivateRepos
               ? rawItems
               : rawItems.filter((raw) => asObj(asObj(raw).repository).private !== true);
             if (items.length === 0) {
@@ -573,7 +598,7 @@ export async function registerGitHubTool(
             if (!query) {
               return { text: "Missing `query` for search_issues.", isError: true };
             }
-            if (!allowPrivateRepos) assertPublicSearchQuery(query);
+            if (!policy.allowPrivateRepos) assertPublicSearchQuery(query);
             if (parsed) {
               const check = await ensurePublicRepo(`${parsed.owner}/${parsed.repo}`);
               if (!check.allowed) {
@@ -584,7 +609,7 @@ export async function registerGitHubTool(
             const scopedQuery = parsed
               ? `${query} repo:${parsed.owner}/${parsed.repo}`
               : query;
-            const safeQuery = allowPrivateRepos ? scopedQuery : `(${scopedQuery}) is:public`;
+            const safeQuery = policy.allowPrivateRepos ? scopedQuery : `(${scopedQuery}) is:public`;
             const sortParam = sort === "best" ? "" : `&sort=${encodeURIComponent(sort)}`;
             const cacheKey = `search_issues:${safeQuery}:${sort}:${limit}`;
             const cached = cache.get(cacheKey);
@@ -597,7 +622,7 @@ export async function registerGitHubTool(
             }
             const data = asObj(JSON.parse(res.text));
             const rawItems = Array.isArray(data.items) ? data.items : [];
-            const items = allowPrivateRepos
+            const items = policy.allowPrivateRepos
               ? rawItems
               : rawItems.filter((raw) => asObj(asObj(raw).repository).private !== true);
             if (items.length === 0) {

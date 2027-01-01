@@ -1,0 +1,14 @@
+packages/core/src/lifeline.ts
+packages/core/src/agent/engine.ts
+packages/core/src/agent/mizar-events.ts
+packages/core/src/agent/mizar-engine.ts
+packages/core/src/lifeline/turn.ts
+packages/core/src/herdr-bridge.ts
+packages/core/src/app.ts
+packages/core/src/chat-index.ts
+packages/core/src/lifeline-store.ts
+packages/core/src/agent/agy-engine.ts
+packages/core/src/agy.ts
+packages/core/src/herdr/turns.ts
+packages/core/src/control.ts
+packages/core/src/control/chat.ts

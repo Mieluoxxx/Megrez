@@ -9,7 +9,6 @@ import {
   resolveMegrezHome,
   resolveMessageRoute,
   h,
-  isExplicitOwner,
   Logger,
   Schema,
   Service,
@@ -47,6 +46,10 @@ interface ResolvedBotVoice {
   speed: number;
   volume: number;
   mode: FishVoiceMode;
+}
+
+interface FishSessionExtensions extends MegrezSessionExtensions {
+  megrezContentTypes?: string[];
 }
 
 function appendContextPrefix(ext: MegrezSessionExtensions, block: string): void {
@@ -201,13 +204,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
     if (!referenceId) return null;
 
     const defaultMode: FishVoiceMode = this.config.mode ?? "smart";
-    const resolvedMode: FishVoiceMode =
-      persisted.mode ??
-      (persisted.autoVoice !== undefined
-        ? persisted.autoVoice
-          ? "always"
-          : "smart"
-        : defaultMode);
+    const resolvedMode: FishVoiceMode = persisted.mode ?? defaultMode;
 
     return {
       botId,
@@ -371,15 +368,11 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
     // Never touches System Prompt or invalidates Prefix Cache; gracefully falls back to text on TTS error.
     this.ctx.middleware(async (session, next) => {
       if (session.argv?.command) return next();
-      const ext = session as unknown as MegrezSessionExtensions;
+      const ext = session as unknown as FishSessionExtensions;
       const { rawText, bot } = resolveMessageRoute(this.ctx, session);
       if (!bot || !this.isBotAllowed(bot)) return next();
 
-      const senderIsOwner = isExplicitOwner(
-        this.ctx.root.megrezAgentPolicy?.owners,
-        session.platform,
-        session.userId,
-      );
+      const senderIsOwner = session.verifiedOwner === true;
       const voice = this.resolveVoiceForBot(bot);
       if (!voice) return next();
 
@@ -400,15 +393,8 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
       }
 
       ext.megrezBeforeSendReply ??= [];
-      ext.megrezBeforeSendReply.push(async ({ botId, replyText, usedTools, isOwner }) => {
+      ext.megrezBeforeSendReply.push(async ({ botId, replyText, usedTools }) => {
         if (!this.client.hasApiKey) return { handled: false };
-        // Keep X/Twitter translation + commentary readable as text unless Owner explicitly asked for voice
-        if (
-          inboundIntent !== "MUST_VOICE" &&
-          ext.megrezContextPrefix?.includes("<x_tweet_context>")
-        ) {
-          return { handled: false };
-        }
         const liveVoice = this.resolveVoiceForBot(bot, botId);
         if (!liveVoice || liveVoice.mode === "off") return { handled: false };
 
@@ -417,11 +403,12 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
           inboundIntent,
           replyText,
           usedTools,
-          isOwner,
+          isOwner: senderIsOwner,
           ownerOnly,
           smartMaxChars,
           readAloudMaxChars: maxChars,
           smartVoiceRatio,
+          contentTypes: ext.megrezContentTypes,
         });
 
         if (decision.action === "suppress_text") {
@@ -529,7 +516,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
             }
 
             // Strict Owner-only gate
-            if (ownerOnly && !tctx.isOwner) {
+            if (ownerOnly && tctx.isOwner !== true) {
               return {
                 text: "Permission denied: speak_voice is restricted to role:owner only. Reply to non-owner users in text instead.",
                 isError: true,
@@ -538,7 +525,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
 
             // Check cooldown for non-Owner BEFORE synthesis (stamp ONLY after success)
             const cdKey = `${tctx.botId ?? "bot"}:${tctx.roomId ?? tctx.channelId ?? "room"}`;
-            if (!tctx.isOwner && nonOwnerCooldownMs > 0) {
+            if (tctx.isOwner !== true && nonOwnerCooldownMs > 0) {
               const last = this.roomCooldowns.get(cdKey) ?? 0;
               const remainMs = nonOwnerCooldownMs - (Date.now() - last);
               if (remainMs > 0) {
@@ -573,7 +560,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
               isGroup: tctx.isGroup,
             });
 
-            if (!tctx.isOwner && nonOwnerCooldownMs > 0) {
+            if (tctx.isOwner !== true && nonOwnerCooldownMs > 0) {
               this.roomCooldowns.set(cdKey, Date.now());
             }
 
@@ -608,11 +595,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
       .command("voice [text:text]", "使用 Fish Audio 合成并发送一条语音")
       .action(async ({ session }, text) => {
         if (!session) return;
-        const owner = isExplicitOwner(
-          this.ctx.root.megrezAgentPolicy?.owners,
-          session.platform,
-          session.userId,
-        );
+        const owner = session.verifiedOwner === true;
         if (!owner && (ownerOnly || !this.config.allowNonOwnerCommand)) {
           return "语音功能仅限管理员（Owner）使用。";
         }
@@ -677,7 +660,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
         if (!session) return;
         if (
           ownerOnly &&
-          !isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, session.platform, session.userId)
+          session.verifiedOwner !== true
         ) {
           return "语音功能仅限管理员（Owner）使用。";
         }
@@ -706,7 +689,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
       .subcommand(".set <referenceId:string>", "为当前 Bot 热切换 Fish Audio 音色（仅管理员）")
       .action(async ({ session }, referenceId) => {
         if (!session) return;
-        if (!isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, session.platform, session.userId)) {
+        if (session.verifiedOwner !== true) {
           return "仅管理员可切换音色。";
         }
         const id = (referenceId ?? "").trim();
@@ -726,7 +709,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
       .subcommand(".mode [mode:string]", "切换语音路由模式：off / manual / smart / always（仅管理员）")
       .action(({ session }, modeArg) => {
         if (!session) return;
-        if (!isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, session.platform, session.userId)) {
+        if (session.verifiedOwner !== true) {
           return "仅管理员可修改语音模式。";
         }
         const botCfg = resolveDefaultBot(this.ctx, session);
@@ -748,7 +731,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
         if (!parsed) {
           return "无效模式，请使用：/voice.mode off | manual | smart | always";
         }
-        this.store.patchBot(botCfg.id, { mode: parsed, autoVoice: undefined });
+        this.store.patchBot(botCfg.id, { mode: parsed });
         return `${botCfg.name}(${botCfg.id}) 语音模式已切换为：${parsed}`;
       });
 
@@ -756,7 +739,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
       .subcommand(".auto [mode:string]", "快捷切换语音模式（on=always / off=smart，仅管理员）")
       .action(({ session }, mode) => {
         if (!session) return;
-        if (!isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, session.platform, session.userId)) {
+        if (session.verifiedOwner !== true) {
           return "仅管理员可修改自动语音开关。";
         }
         const botCfg = resolveDefaultBot(this.ctx, session);
@@ -773,7 +756,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
                 ? "smart"
                 : "always";
 
-        this.store.patchBot(botCfg.id, { mode: nextMode, autoVoice: undefined });
+        this.store.patchBot(botCfg.id, { mode: nextMode });
         return `${botCfg.name}(${botCfg.id}) 语音模式已切换为：${nextMode}（可用 /voice.mode 精细切换）`;
       });
 
@@ -783,7 +766,7 @@ export class FishTtsService extends Service<FishTtsPluginConfig> {
         if (!session) return;
         if (
           ownerOnly &&
-          !isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, session.platform, session.userId)
+          session.verifiedOwner !== true
         ) {
           return "语音功能仅限管理员（Owner）使用。";
         }

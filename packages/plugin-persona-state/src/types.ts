@@ -1,5 +1,3 @@
-import type { MegrezInputGuardConfig } from "@megrez/core";
-
 export interface CircadianConfig {
   /** Enable real-world local clock & schedule awareness (default true) */
   enabled?: boolean;
@@ -20,12 +18,6 @@ export interface EnergyConfig {
   longReplyDebt?: number;
   /** Extra fatigue debt when handling harassment (default 3.0) */
   harassmentDebt?: number;
-  /** Legacy fields kept optional for config backwards-compatibility */
-  dayRecoveryPerMin?: number;
-  nightRecoveryPerMin?: number;
-  normalCost?: number;
-  lateNightExtraCost?: number;
-  harassmentExtraCost?: number;
 }
 
 export interface HarassmentEscalationConfig {
@@ -109,8 +101,6 @@ export interface PersonaStatePluginConfig {
   bots?: string[];
   /** Custom SQLite database path (default ~/.megrez/persona-state.sqlite) */
   dbFile?: string;
-  /** Semantic screening config (Gemini Decision 1 / Embedding 2 / Hybrid) */
-  inputGuard?: MegrezInputGuardConfig;
   /** Semantic keyword mention + short-window sticky conversation wakeup */
   wakeup?: WakeupConfig;
   /** Circadian clock & daily routine awareness */

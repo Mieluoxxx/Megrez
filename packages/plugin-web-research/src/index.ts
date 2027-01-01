@@ -2,7 +2,11 @@ import { Logger, Schema, Service } from "@megrez/core";
 import type { McpServerConfig } from "@mizar/sdk";
 import type { Context, Plugin, Schema as SchemaType } from "cordis";
 
-import { registerGitHubTool } from "./github.js";
+import {
+  createGitHubAccessPolicy,
+  registerGitHubTool,
+  type GitHubAccessPolicy,
+} from "./github.js";
 import { registerWebFetchTool } from "./web-fetch.js";
 
 const logger = new Logger("web-research");
@@ -37,6 +41,8 @@ function buildResearchPromptSection(opts: {
   webFetch: boolean;
   exa: boolean;
   deepWiki: boolean;
+  delegateTargets: string[];
+  qqForwardAvailable: boolean;
 }): string {
   const lines = [
     "<web_research_capabilities>",
@@ -65,10 +71,18 @@ function buildResearchPromptSection(opts: {
   lines.push(
     "- Fast vs. slow division of labor:",
     "  - Handle single GitHub repo lookups, repo searches, README/file reads, and web/doc checks yourself in seconds.",
-    "  - Only delegate to `浮浮酱` (Owner-only) when deep multi-repo audits, local cloning/execution, or code/config modifications are needed.",
-    "- Presentation in QQ groups: when a GitHub repo summary or search list exceeds ~400 chars, prefer calling `qq_interact(action=\"send_forward\")` with clean structured nodes (e.g. 1. 结论概览 / 2. 核心机制或项目清单 / 3. 风险与链接) instead of dumping a wall of text.",
-    "</web_research_capabilities>",
   );
+  if (opts.delegateTargets.length > 0) {
+    lines.push(
+      `  - Only delegate to live team directory Bot(s) ${opts.delegateTargets.join(", ")} (Owner-only) when deep multi-repo audits, local cloning/execution, or code/config modifications are needed.`,
+    );
+  }
+  if (opts.qqForwardAvailable) {
+    lines.push(
+      "- Presentation in QQ groups: when a GitHub repo summary or search list exceeds ~400 chars, prefer calling `qq_interact(action=\"send_forward\")` with clean structured nodes (e.g. 1. 结论概览 / 2. 核心机制或项目清单 / 3. 风险与链接) instead of dumping a wall of text.",
+    );
+  }
+  lines.push("</web_research_capabilities>");
   return lines.join("\n");
 }
 
@@ -77,14 +91,22 @@ export class WebResearchService extends Service<WebResearchPluginConfig> {
     optional: ["health", "mizar"],
   };
 
+  readonly githubPolicy: GitHubAccessPolicy;
+
   constructor(ctx: Context, config: WebResearchPluginConfig = {}) {
     super(ctx, "web-research", true);
     this.config = config;
+    this.githubPolicy = createGitHubAccessPolicy({
+      token: config.githubToken,
+      useGhCliToken: config.useGhCliToken,
+      allowPrivateRepos: config.allowPrivateRepos,
+      enabled: config.enableGitHub !== false,
+    });
   }
 
   protected async start(): Promise<void> {
     const reporter = this.ctx.get("health")?.claim("web-research", this.ctx);
-    const enableGitHub = this.config.enableGitHub !== false;
+    const enableGitHub = this.githubPolicy.enabled;
     const enableWebFetch = this.config.enableWebFetch !== false;
     const enableExaMcp = this.config.enableExaMcp !== false;
     const enableDeepWikiMcp = this.config.enableDeepWikiMcp !== false;
@@ -96,9 +118,7 @@ export class WebResearchService extends Service<WebResearchPluginConfig> {
     let ghAuthNote = "";
     if (enableGitHub) {
       const { authSource } = await registerGitHubTool(this.ctx, {
-        token: this.config.githubToken,
-        useGhCliToken: this.config.useGhCliToken !== false,
-        allowPrivateRepos: Boolean(this.config.allowPrivateRepos),
+        policy: this.githubPolicy,
         cacheTtlMs,
         timeoutMs,
       });
@@ -113,16 +133,29 @@ export class WebResearchService extends Service<WebResearchPluginConfig> {
       registered.push("web_fetch");
     }
 
+    const buildPrompt = () => {
+      const team = this.ctx.get("team");
+      const delegateTargets = (team?.listBots() ?? [])
+        .filter((bot) => !bot.private)
+        .map((bot) => `${bot.name} (${bot.id})`);
+      const qqForwardAvailable = this.ctx.agentTools
+        .definitions()
+        .some((tool) => tool.name === "qq_interact");
+      return buildResearchPromptSection({
+        github: enableGitHub,
+        webFetch: enableWebFetch,
+        exa: enableExaMcp,
+        deepWiki: enableDeepWikiMcp,
+        delegateTargets,
+        qqForwardAvailable,
+      });
+    };
     this.ctx.agentPrompts.add(
       {
         id: "megrez-web-research",
         order: 24,
-        content: buildResearchPromptSection({
-          github: enableGitHub,
-          webFetch: enableWebFetch,
-          exa: enableExaMcp,
-          deepWiki: enableDeepWikiMcp,
-        }),
+        content: buildPrompt(),
+        render: () => buildPrompt(),
       },
       this.ctx,
     );

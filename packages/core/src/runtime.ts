@@ -21,13 +21,17 @@ export {
   MegrezContext as Context,
   Session,
   Universal,
+  accountRoomId,
   type CommandAction,
   type CommandArgv,
   type MegrezContextOptions,
   type Middleware,
   type Next,
+  type ReplyAddress,
   type SessionArgv,
   type StrippedContent,
+  type TurnSignal,
+  type TurnSignalState,
 } from "./channel.js";
 
 export { Element, h, type Fragment } from "./elements.js";

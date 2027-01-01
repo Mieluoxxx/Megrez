@@ -11,8 +11,7 @@ export const VALID_REASONING_EFFORTS: readonly ReasoningEffort[] = [
 
 export function parseReasoningEffort(raw?: string): ReasoningEffort | null {
   if (!raw) return null;
-  const s = raw.trim().toLowerCase();
-  if (s === "none" || s === "0") return "off";
+  const s = raw.trim();
   if ((VALID_REASONING_EFFORTS as readonly string[]).includes(s)) {
     return s as ReasoningEffort;
   }
@@ -22,6 +21,17 @@ export function parseReasoningEffort(raw?: string): ReasoningEffort | null {
 export interface ModelSelection {
   provider?: string;
   model?: string;
+}
+
+export function canonicalModelSelection(selection: ModelSelection): ModelSelection {
+  const provider = selection.provider?.trim() || undefined;
+  const model = selection.model?.trim() || undefined;
+  if (provider && model && model.startsWith(`${provider}/`)) {
+    throw new Error(
+      `Model "${model}" must not include provider prefix "${provider}/".`,
+    );
+  }
+  return { provider, model };
 }
 
 export function resolveBotModelKey(lifelineKey: string, botId?: string): string {

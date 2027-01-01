@@ -40,7 +40,7 @@ export async function listCapabilities(ctx: Context, bot: MegrezBotConfig) {
 
 export async function sessionConfig(ctx: Context, bot: MegrezBotConfig, key: string, patch: ConfigPatch = {}) {
   const result = await configureBot(ctx, bot, patch);
-  const pressure = await ctx.lifeline.getContextPressure(key, result.effective).catch(() => null);
+  const pressure = await ctx.lifeline.getContextPressure(key, result.effective, bot.id).catch(() => null);
   return {
     config: {
       provider: result.effective.provider ?? null,

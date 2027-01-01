@@ -22,7 +22,7 @@ declare module "cordis" {
     lifeline: LifelineService;
     megrezMemory: MemoryService;
     team: TeamService;
-    megrezAgentPolicy?: Pick<MegrezAgentPolicyConfig, "owners" | "aliases" | "groupPolicy" | "inputGuard">;
+    megrezAgentPolicy?: Pick<MegrezAgentPolicyConfig, "aliases" | "inputGuard">;
     inbox: InboxService;
     outbox: OutboxService;
     workingState: WorkingStateService;
@@ -37,7 +37,7 @@ declare module "cordis" {
 }
 
 export * as MegrezAgentPlugin from "./agent-plugin.js";
-export { formatSpeakerHeader, isExplicitOwner } from "./agent-plugin.js";
+export { formatSpeakerHeader } from "./agent-plugin.js";
 export * from "./agy.js";
 export * from "./app.js";
 export * from "./bot-bundle.js";

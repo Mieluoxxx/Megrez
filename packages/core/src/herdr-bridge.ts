@@ -20,6 +20,7 @@ import {
   DEFAULT_HERDR_BRIDGE_PORT,
   ensureMegrezApiToken,
   type FederatedRoomMessage,
+  type FederatedRoomRecord,
 } from "./federation.js";
 import { Logger, Service } from "./runtime.js";
 import { dispatchBotRpc } from "./herdr/bots.js";
@@ -432,6 +433,24 @@ export function mapLifelineRowsToUiEvents(
   return events;
 }
 
+function paginateUiEvents(
+  events: Array<Record<string, unknown>>,
+  limit: number,
+  cursor?: number | null,
+): { events: Array<Record<string, unknown>>; has_more: boolean; next_cursor: number | null } {
+  const filtered = typeof cursor === "number" && Number.isFinite(cursor)
+    ? events.filter((event) => Number(event.seq ?? 0) < cursor)
+    : events;
+  const page = filtered.slice(-limit);
+  const hasMore = filtered.length > page.length;
+  const oldest = page.length > 0 ? Number(page[0]?.seq ?? 0) : null;
+  return {
+    events: page,
+    has_more: hasMore,
+    next_cursor: hasMore && oldest !== null ? oldest : null,
+  };
+}
+
 /**
  * Standard TCP NDJSON JSON-RPC 2.0 server (`ctx.herdrBridge`) exposed by Megrez
  * so Herdr clients (local `127.0.0.1` or trusted remote peers) connect directly
@@ -627,6 +646,8 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
             ...roomMessageEvent(payload.message as FederatedRoomMessage),
           });
           this.broadcastToRoom(payload.room_id, "room.message", payload);
+        } else if (event === "room.updated" && payload.room) {
+          this.broadcastToRoom((payload.room as FederatedRoomRecord).id, event, payload);
         } else if (event === "room.member_state" && typeof payload.room_id === "string") {
           const busy = payload.state === "thinking";
           this.broadcastToRoom(payload.room_id, "turn.state", {
@@ -994,7 +1015,7 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
             ? { dm_done_at: this.ctx.lifeline.getBotDmDoneAt?.(bot.id) ?? 0 }
             : {}),
         });
-        const pressure = await this.ctx.lifeline.getContextPressure(sessionKey).catch(() => null);
+        const pressure = await this.ctx.lifeline.getContextPressure(sessionKey, undefined, bot.id).catch(() => null);
         if (pressure) {
           this.broadcastToBot(bot.id, "context.updated", {
             session_id: sessionKey,
@@ -1139,17 +1160,41 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
     );
   }
 
+  private resolveManagedBot(botId: string, expectedUuid: string): MegrezBotConfig {
+    const cleanId = botId.trim();
+    const bots = this.ctx.team?.listBots() ?? [];
+    const bot =
+      bots.find((b) => b.id === cleanId) ??
+      bots.find((b) => b.id.toLowerCase() === cleanId.toLowerCase());
+    const hostId = this.ctx.federation?.hostId ?? "local";
+    if (!bot) throw new Error(`Bot "${cleanId}" not found on host "${hostId}"`);
+    const actualUuid = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+    if (!actualUuid || actualUuid.toLowerCase() !== expectedUuid.trim().toLowerCase()) {
+      throw new Error(`Bot UUID mismatch for "${bot.id}@${hostId}"`);
+    }
+    return bot;
+  }
+
+  private assertBotSessionKey(bot: MegrezBotConfig, candidate: string): string {
+    const dmKey = `dm:${bot.id}`;
+    if (candidate === dmKey) return dmKey;
+    const taskPrefix = `task:${bot.id}:`;
+    if (candidate.startsWith(taskPrefix) && candidate.length > taskPrefix.length) return candidate;
+    throw new Error(`Session "${candidate}" does not belong to bot "${bot.id}"`);
+  }
+
   private async loadBotUiEvents(
     bot: MegrezBotConfig,
     dmKey: string,
     limit: number,
-    opts?: { includeArchived?: boolean },
+    opts?: { includeArchived?: boolean; fetchLimit?: number },
   ): Promise<{ events: Array<Record<string, unknown>>; archivedParts: number }> {
     const life = this.ctx.lifeline.getLifeline(dmKey);
     const archivedParts = life?.segments.length ?? 0;
+    const fetchLimit = opts?.fetchLimit ?? Math.max(limit * 4, 160);
 
     if (life && !opts?.includeArchived) {
-      const history = await this.ctx.lifeline.activeHistory(dmKey, Math.max(limit * 4, 160), bot).catch(() => null);
+      const history = await this.ctx.lifeline.activeHistory(dmKey, fetchLimit, bot).catch(() => null);
       if (history?.messages.length) {
         const mapped = mapMizarHistoryToUiEvents(history.messages, dmKey);
         if (mapped.length) return { events: mapped, archivedParts };
@@ -1158,7 +1203,7 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
 
     const hist = await this.ctx.lifeline.getFullHistory(dmKey, {
       all: Boolean(opts?.includeArchived),
-      limit,
+      limit: Math.max(limit, fetchLimit),
     });
     return {
       events: mapLifelineRowsToUiEvents(hist.messages ?? [], dmKey),
@@ -1171,12 +1216,14 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
     limit = 40,
     sessionKey = `dm:${bot.id}`,
   ): Promise<Record<string, unknown>> {
-
+    const pageSize = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.floor(limit))) : 40;
+    const life = this.ctx.lifeline.getLifeline(sessionKey);
     const [uiHist, snapshot] = await Promise.all([
-      this.loadBotUiEvents(bot, sessionKey, limit),
+      this.loadBotUiEvents(bot, sessionKey, pageSize, { fetchLimit: Math.max(pageSize * 4, 160) }),
       sessionConfig(this.ctx, bot, sessionKey),
     ]);
-    const events = uiHist.events;
+    const page = paginateUiEvents(uiHist.events, pageSize);
+    const events = page.events;
     const maxSeq = events.reduce((m, e) => Math.max(m, Number(e.seq ?? 0)), 0);
     if (maxSeq > (this.syntheticSeqByKey.get(sessionKey) ?? 0)) {
       this.syntheticSeqByKey.set(sessionKey, maxSeq);
@@ -1191,7 +1238,7 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
         title: bot.name || bot.id,
         cwd,
         machine: this.ctx.federation?.hostId ?? null,
-        created_at: Date.now(),
+        created_at: life?.activeStartedAtMs ?? Date.now(),
         updated_at: Date.now(),
         handoff_segments: uiHist.archivedParts,
       },
@@ -1204,8 +1251,8 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
       last_turn_trigger: "user",
       ...snapshot,
       events,
-      has_more: false,
-      next_cursor: null,
+      has_more: page.has_more,
+      next_cursor: page.next_cursor,
       active_turn: activeTurn,
       pending_interactions: [],
       queued_inputs: this.ctx.lifeline.listQueued(sessionKey),
@@ -1324,6 +1371,40 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
     }
     if (client.roomId) return dispatchRoomSession(this.ctx, client.roomId, method, params);
 
+    if (method === "bot.create") {
+      return dispatchBotRpc(this.ctx, null, method, params, () => undefined);
+    }
+    if (
+      method === "bot.delete" ||
+      method === "bot.inspect" ||
+      method === "bot.set_workspace" ||
+      method === "bot.rename" ||
+      method === "bot.recover"
+    ) {
+      const targetIds = new Set<string>();
+      for (const raw of [
+        client.botId,
+        params.bot_id,
+        method === "bot.delete" ? params.id : undefined,
+      ]) {
+        if (typeof raw !== "string") continue;
+        const clean = raw.trim();
+        if (!clean) throw new Error(`Method "${method}" requires a non-empty explicit bot target`);
+        targetIds.add(clean);
+      }
+      if (targetIds.size === 0) throw new Error(`Method "${method}" requires an explicit bot target`);
+      if (targetIds.size > 1) {
+        throw new Error(`Conflicting bot targets for "${method}": ${Array.from(targetIds).join(", ")}`);
+      }
+      const requestedBotId = Array.from(targetIds)[0]!;
+      const expectedUuid = typeof params.expected_bot_uuid === "string" ? params.expected_bot_uuid.trim() : "";
+      if (!expectedUuid) throw new Error(`Method "${method}" requires expected_bot_uuid`);
+      const managedBot = this.resolveManagedBot(requestedBotId, expectedUuid);
+      return dispatchBotRpc(this.ctx, managedBot, method, params, (event, payload) => {
+        this.broadcastToBot(managedBot.id, event, payload);
+      });
+    }
+
     const bot = this.resolveBot(
       (typeof params.bot_id === "string" ? params.bot_id : null) ?? client.botId,
     );
@@ -1336,42 +1417,81 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
       return dispatchMemoryRpc(this.ctx, bot.id, method, params);
     }
     const dmKey = `dm:${bot.id}`;
-    const sessionId = typeof params.session_id === "string" ? params.session_id.trim() : null;
-    const requestedTask = sessionId?.startsWith("task:") ? sessionId : null;
-    const targetKey = sessionId === dmKey ? dmKey : requestedTask ?? client.sessionKey ?? dmKey;
+    const explicitSession = typeof params.session_id === "string" ? params.session_id.trim() : "";
+    if (explicitSession) this.assertBotSessionKey(bot, explicitSession);
+    const targetKey = explicitSession || client.sessionKey || dmKey;
+    this.assertBotSessionKey(bot, targetKey);
 
     switch (method) {
       case "session.subscribe": {
-        if (targetKey !== dmKey && !targetKey.startsWith(`task:${bot.id}:`)) {
-          throw new Error("Task session does not belong to this bot");
-        }
         client.sessionKey = targetKey === dmKey ? null : targetKey;
         return this.buildBotSnapshot(bot, Number(params.limit ?? 40), targetKey);
       }
 
       case "session.events": {
-        const uiHist = await this.loadBotUiEvents(bot, targetKey, Number(params.limit ?? 60));
-        return { events: uiHist.events, has_more: false, next_cursor: null, segment_id: targetKey };
+        const rawLimit = Number(params.limit ?? 60);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 60;
+        const rawCursor = params.cursor ?? params.before_seq;
+        let cursor: number | null = null;
+        if (rawCursor !== undefined && rawCursor !== null && rawCursor !== "") {
+          const parsedCursor = Number(rawCursor);
+          if (!Number.isFinite(parsedCursor)) throw new Error("Invalid session.events cursor");
+          cursor = parsedCursor;
+        }
+        const includeArchived = Boolean(params.include_archived ?? params.all);
+        const uiHist = await this.loadBotUiEvents(bot, targetKey, limit, {
+          includeArchived,
+          fetchLimit: 5000,
+        });
+        const page = paginateUiEvents(uiHist.events, limit, cursor);
+        return {
+          events: page.events,
+          has_more: page.has_more,
+          next_cursor: page.next_cursor,
+          segment_id: targetKey,
+        };
       }
 
       case "session.list": {
-        const life = this.ctx.lifeline.getLifeline(dmKey);
-        const sessions = [
+        const states = this.ctx.lifeline.listLifelines();
+        const updatedByKey = new Map(states.map((state) => [state.lifelineKey, state.updatedAtMs]));
+        const dmLife = this.ctx.lifeline.getLifeline(dmKey);
+        const sessions: Array<Record<string, unknown>> = [
           {
             id: dmKey,
-            title: `${bot.name} · Part ${life?.activePartNumber ?? 1}`,
+            title: `${bot.name} · Part ${dmLife?.activePartNumber ?? 1}`,
             cwd: bot.cwd ?? this.ctx.lifeline.workspaceRoot,
-            updated_at: Date.now(),
-            event_count: 0,
+            updated_at: updatedByKey.get(dmKey) ?? dmLife?.activeStartedAtMs ?? 0,
+            event_count: this.ctx.lifeline.chatIndex.countMessages(dmKey),
           },
         ];
+        const taskKeys = new Set<string>();
+        for (const state of states) {
+          if (state.lifelineKey.startsWith(`task:${bot.id}:`)) taskKeys.add(state.lifelineKey);
+        }
+        for (const key of this.ctx.lifeline.chatIndex.listLifelineKeys(`task:${bot.id}:`)) {
+          taskKeys.add(key);
+        }
+        for (const key of Array.from(taskKeys).sort()) {
+          const life = this.ctx.lifeline.getLifeline(key);
+          const slug = key.slice(`task:${bot.id}:`.length);
+          sessions.push({
+            id: key,
+            title: life ? `Task ${slug} · Part ${life.activePartNumber}` : `Task ${slug}`,
+            cwd: bot.cwd ?? this.ctx.lifeline.workspaceRoot,
+            updated_at: updatedByKey.get(key) ?? life?.activeStartedAtMs ?? 0,
+            event_count: this.ctx.lifeline.chatIndex.countMessages(key),
+          });
+        }
         return { sessions };
       }
 
       case "session.new": {
-        // Isolated task session: allocate a dedicated `task:<botId>:<id>` lifeline key
-        // without touching the Bot's main DM chat or colliding with `isBusy(dmKey)`.
+        const requestedTask = explicitSession.startsWith("task:") ? explicitSession : null;
         if (params.isolated === true || requestedTask) {
+          if (params.isolated === true && explicitSession && !requestedTask) {
+            throw new Error("Isolated session.new cannot target a DM session");
+          }
           const taskKey =
             requestedTask ??
             `task:${bot.id}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1397,12 +1517,18 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
         const result = method === "queue.remove"
           ? this.ctx.lifeline.removeQueued(targetKey, id)
           : await this.ctx.lifeline.promoteQueuedToSteer(targetKey, id);
-        return { ok: true, ...result };
+        const removed = "removed" in result ? result.removed === true : false;
+        const accepted = "accepted" in result ? result.accepted === true : false;
+        return { ok: method === "queue.remove" ? removed : accepted, ...result };
       }
 
       case "turn.cancel": {
-        await this.ctx.lifeline.stopTurn(targetKey, { clearQueue: false });
-        return { ok: true };
+        const result = await this.ctx.lifeline.stopTurn(targetKey, { clearQueue: false });
+        return {
+          ok: result.cancelled === true,
+          cancelled: result.cancelled === true,
+          clearedQueue: result.clearedQueue,
+        };
       }
 
       case "capabilities.list":

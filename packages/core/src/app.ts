@@ -9,7 +9,8 @@ import { Context as MegrezContextCtor, HttpService } from "./runtime.js";
 import * as MegrezAgentPlugin from "./agent-plugin.js";
 import { AgyService } from "./agy.js";
 import {
-  expandHomePath,
+  assertNoRetiredConfig,
+  resolveMegrezHome,
   resolveSessionsDirOption,
   type MegrezConfig,
 } from "./config.js";
@@ -19,12 +20,12 @@ import { HcEventBridgeService } from "./hc-bridge.js";
 import { HealthService } from "./health.js";
 import { HerdrBridgeService } from "./herdr-bridge.js";
 import { InboxService } from "./inbox.js";
+import { InputGuardPlugin } from "./input-guard.js";
 import { LifelineService } from "./lifeline.js";
 import { MemoryService } from "./memory-service.js";
 import { MizarService } from "./mizar.js";
 import { OutboxService } from "./outbox.js";
 import {
-  loadMegrezPluginDir,
   loadPluginsFromConfig,
   type LoadedExternalPlugin,
 } from "./plugin-loader.js";
@@ -37,6 +38,7 @@ export interface CreateMegrezAppOptions {
   config: MegrezConfig;
   workspace: string;
   configDir?: string;
+  runtimeDir?: string;
   sessionsDir?: string | "none";
   toolsMode?: BridgeToolsMode;
   codemodeOnly?: boolean;
@@ -66,6 +68,8 @@ export async function createMegrezApp(
   opts: CreateMegrezAppOptions,
 ): Promise<MegrezAppHandle> {
   const { config, workspace } = opts;
+  assertNoRetiredConfig(config, "createMegrezApp");
+  const runtimeDir = opts.runtimeDir ?? resolveMegrezHome();
   await mkdir(workspace, { recursive: true });
 
   const allAliases = Array.from(
@@ -115,8 +119,6 @@ export async function createMegrezApp(
     steward: config.steward,
     isolated,
     mock: Boolean(opts.mock),
-    identity: config.identity,
-    personality: config.personality,
     defaultProvider: config.provider,
     defaultModel: config.model,
     onUnexpectedExit: opts.onUnexpectedExit,
@@ -153,11 +155,8 @@ export async function createMegrezApp(
   // 6. Multi-Bot Team Orchestration (`ctx.team`)
   ctx.plugin(TeamService as unknown as Plugin.Object<Context, any>, {
     bots: config.bots,
-    mainBotIds: config.mainBotIds,
     defaultBotId: config.defaultBotId,
     rooms: config.rooms,
-    defaultIdentity: config.identity,
-    defaultPersonality: config.personality,
     coordinationFile:
       sessionsDir === "none" ? false : config.coordinationFile,
     workspaceRoot: workspace,
@@ -167,62 +166,46 @@ export async function createMegrezApp(
   ctx.plugin(InboxService as unknown as Plugin.Object<Context, any>, {
     ...(sessionsDir === "none"
       ? { dbFile: false }
-      : opts.configDir
-        ? { dbFile: path.join(opts.configDir, "inbox.sqlite") }
-        : {}),
+      : { dbFile: path.join(runtimeDir, "inbox.sqlite") }),
   });
   ctx.plugin(WorkingStateService as unknown as Plugin.Object<Context, any>, {
     ...(sessionsDir === "none"
       ? { dbFile: false }
-      : opts.configDir
-        ? { dbFile: path.join(opts.configDir, "working-state.sqlite") }
-        : {}),
+      : { dbFile: path.join(runtimeDir, "working-state.sqlite") }),
   });
 
   // 6.4 Persistent Outbox (`ctx.outbox`) with monotonic cursors, L0/L1/L2 gating & SessionHooks
   ctx.plugin(OutboxService as unknown as Plugin.Object<Context, any>, {
     ...(sessionsDir === "none"
       ? { dbFile: false }
-      : opts.configDir
-        ? { dbFile: path.join(opts.configDir, "outbox.sqlite") }
-        : {}),
+      : { dbFile: path.join(runtimeDir, "outbox.sqlite") }),
   });
 
   // 6.5 Per-host Scheduled Automations (`ctx.schedules`) + Composable SessionHooks
   ctx.plugin(ScheduleService as unknown as Plugin.Object<Context, any>, {
     ...(sessionsDir === "none"
       ? { dbFile: false, timer: false }
-      : opts.configDir
-        ? { dbFile: path.join(opts.configDir, "schedules.sqlite") }
-        : {}),
+      : { dbFile: path.join(runtimeDir, "schedules.sqlite") }),
   });
 
   // 6.6 NSHerdr Tasks Board Bridge (`ctx.tasksBridge`) + Role-scoped SessionHooks
   ctx.plugin(TasksBridgeService as unknown as Plugin.Object<Context, any>);
 
   // 7. Megrez Agent Middleware & Declarative Commands
-  const mergedOwners = Array.from(
-    new Set([
-      ...(config.agent?.owners ?? []),
-      ...(config.channels?.qq?.owners ?? []),
-    ]),
-  );
   ctx.plugin(MegrezAgentPlugin as unknown as Plugin.Object<Context, any>, {
-    groupPolicy:
-      config.agent?.groupPolicy ??
-      config.channels?.qq?.groupPolicy ??
-      config.channels?.telegram?.groupPolicy ??
-      "mention",
     dmPolicy: config.agent?.dmPolicy ?? "all",
     allowHostToolsInGroup: config.agent?.allowHostToolsInGroup ?? false,
     errorReply: config.agent?.errorReply,
     inputGuard: config.agent?.inputGuard,
     aliases: allAliases,
-    owners: mergedOwners,
     blockedUsers: config.agent?.blockedUsers,
     allowedUsers: config.agent?.allowedUsers,
     allowedChannels: config.agent?.allowedChannels,
   });
+  const inputGuardConfig = config.agent?.inputGuard;
+  if (inputGuardConfig?.enabled === true) {
+    ctx.plugin(InputGuardPlugin, inputGuardConfig);
+  }
 
   // 8.5 Local Unix-socket Control Plane for `megrez` CLI (`status`, `bots`, `works`, `chat`, `shutdown`)
   if (opts.controlSocket !== false) {
@@ -246,14 +229,14 @@ export async function createMegrezApp(
         ? { enableHerdrCore: config.herdr.enableHerdrCore }
         : {}),
       ...(config.herdr?.controlPlane ? { controlPlane: config.herdr.controlPlane } : {}),
-      ...(opts.configDir ? { homeDir: opts.configDir } : {}),
+      homeDir: runtimeDir,
       ...(sessionsDir === "none" ? { dbFile: false } : {}),
     });
     ctx.plugin(HerdrBridgeService as unknown as Plugin.Object<Context, any>, {
       ...(config.herdr?.hostId ? { hostId: config.herdr.hostId } : {}),
       ...(config.herdr?.bindHost ? { bindHost: config.herdr.bindHost } : {}),
       ...(config.herdr?.port !== undefined ? { port: config.herdr.port } : {}),
-      ...(opts.configDir ? { homeDir: opts.configDir } : {}),
+      homeDir: runtimeDir,
     });
     if (config.herdr?.enableHerdrCore !== false) {
       ctx.plugin(HcEventBridgeService as unknown as Plugin.Object<Context, any>, {
@@ -275,14 +258,16 @@ export async function createMegrezApp(
     baseDir,
   );
 
-  // 11. Legacy Megrez plugin directories (plugin.mjs + mcp.json + SKILL.md)
-  for (const dir of config.pluginDirs ?? []) {
-    const expanded = expandHomePath(dir);
-    const resolvedDir = path.isAbsolute(expanded)
-      ? expanded
-      : path.resolve(workspace, expanded);
-    await loadMegrezPluginDir(ctx, resolvedDir);
-  }
+
+  const stopApp = async () => {
+    const lifeline = ctx.lifeline;
+    if (lifeline) {
+      lifeline.beginShutdown();
+      await lifeline.waitForShutdown();
+    }
+    await ctx.stop();
+  };
+  let stopPromise: Promise<void> | null = null;
 
   return {
     ctx,
@@ -294,12 +279,13 @@ export async function createMegrezApp(
           await ctx.mizar.ensureStarted();
         }
       } catch (err) {
-        await ctx.stop();
+        await stopApp();
         throw err;
       }
     },
-    async stop() {
-      await ctx.stop();
+    stop() {
+      if (!stopPromise) stopPromise = stopApp();
+      return stopPromise;
     },
   };
 }

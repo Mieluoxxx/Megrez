@@ -1,10 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import type { McpServerConfig } from "@mizar/sdk";
 import type { Context, ForkScope, Plugin } from "cordis";
 
 import { Logger } from "./runtime.js";
@@ -19,6 +17,36 @@ export interface LoadedExternalPlugin {
   fork: ForkScope;
 }
 
+function assertNativeEsm(resolvedPath: string): void {
+  const ext = path.extname(resolvedPath).toLowerCase();
+  if (ext === ".mjs") return;
+  if (ext === ".cjs") {
+    throw new Error(
+      `Plugin "${resolvedPath}" is CommonJS; only native ESM Cordis plugins are supported.`,
+    );
+  }
+  if (ext !== ".js") {
+    throw new Error(`Plugin "${resolvedPath}" is not a supported native ESM module.`);
+  }
+  let dir = path.dirname(resolvedPath);
+  while (true) {
+    const pkgPath = path.join(dir, "package.json");
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { type?: string };
+      if (pkg.type === "module") return;
+      throw new Error(
+        `Plugin "${resolvedPath}" is not a native ESM module (package.json lacks "type": "module").`,
+      );
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  throw new Error(
+    `Plugin "${resolvedPath}" is not a native ESM module (no ESM package.json found).`,
+  );
+}
+
 function resolveLocalPluginEntry(absDirOrFile: string): string {
   if (!existsSync(absDirOrFile)) {
     throw new Error(`Plugin path does not exist: "${absDirOrFile}"`);
@@ -30,7 +58,7 @@ function resolveLocalPluginEntry(absDirOrFile: string): string {
       module?: string;
       exports?: unknown;
     };
-    const mainRel = pkg.main ?? pkg.module;
+    const mainRel = pkg.module ?? pkg.main;
     if (mainRel) {
       const candidate = path.resolve(absDirOrFile, mainRel);
       if (existsSync(candidate)) return candidate;
@@ -40,10 +68,8 @@ function resolveLocalPluginEntry(absDirOrFile: string): string {
     "lib/index.js",
     "dist/index.js",
     "plugin.mjs",
-    "plugin.js",
     "index.mjs",
     "index.js",
-    "index.cjs",
   ]) {
     const candidate = path.join(absDirOrFile, name);
     if (existsSync(candidate)) return candidate;
@@ -61,10 +87,9 @@ function isPathLike(specifier: string): boolean {
 }
 
 /**
- * Dynamically imports a native Megrez/Cordis plugin (ESM or CJS) from either:
+ * Dynamically imports a native Megrez/Cordis ESM plugin from either:
  * - a local path (e.g., `./my-plugin`, `../my-plugin`), OR
- * - an npm/workspace package name (e.g., `@megrez/plugin-x`, `@megrez/channel-snowluma`,
- *   or short name like `x` -> `@megrez/plugin-x`, `snowluma` -> `@megrez/channel-snowluma`).
+ * - an npm/workspace package name (e.g., `@megrez/plugin-x`).
  */
 export async function importMegrezPlugin(
   specifier: string,
@@ -76,36 +101,27 @@ export async function importMegrezPlugin(
     createRequire(path.join(process.cwd(), "package.json")),
     createRequire(import.meta.url),
   ];
-  const req = resolvers[0]!;
 
   let resolvedPath: string;
   if (isPathLike(specifier)) {
-    const expanded = expandHomePath(specifier);
-    const abs = path.isAbsolute(expanded)
-      ? expanded
-      : path.resolve(baseDir, expanded);
-    resolvedPath = resolveLocalPluginEntry(abs);
+    if (specifier.startsWith("file://")) {
+      resolvedPath = resolveLocalPluginEntry(fileURLToPath(specifier));
+    } else {
+      const expanded = expandHomePath(specifier);
+      const abs = path.isAbsolute(expanded)
+        ? expanded
+        : path.resolve(baseDir, expanded);
+      resolvedPath = resolveLocalPluginEntry(abs);
+    }
   } else {
-    const candidates = [
-      specifier,
-      ...(specifier.startsWith("@") || specifier.startsWith("megrez-")
-        ? []
-        : [
-            `@megrez/plugin-${specifier}`,
-            `@megrez/channel-${specifier}`,
-            `megrez-plugin-${specifier}`,
-          ]),
-    ];
     let found: string | null = null;
     let lastErr: unknown;
-    outer: for (const r of resolvers) {
-      for (const c of candidates) {
-        try {
-          found = r.resolve(c);
-          break outer;
-        } catch (err) {
-          lastErr = err;
-        }
+    for (const r of resolvers) {
+      try {
+        found = r.resolve(specifier);
+        break;
+      } catch (err) {
+        lastErr = err;
       }
     }
     if (!found) {
@@ -116,17 +132,8 @@ export async function importMegrezPlugin(
     resolvedPath = found;
   }
 
-  let mod: unknown;
-  const ext = path.extname(resolvedPath).toLowerCase();
-  if (ext === ".cjs") {
-    mod = req(resolvedPath);
-  } else {
-    try {
-      mod = await import(pathToFileURL(resolvedPath).href);
-    } catch {
-      mod = req(resolvedPath);
-    }
-  }
+  assertNativeEsm(resolvedPath);
+  const mod = await import(pathToFileURL(resolvedPath).href);
 
   const record = mod as Record<string, unknown>;
   const plugin: unknown =
@@ -193,48 +200,4 @@ export async function loadPluginsFromConfig(
   }
 
   return loaded;
-}
-
-/**
- * Loads a directory bundle containing `mcp.json` + optional Megrez/Cordis plugin entry.
- * Keeps compatibility with Megrez's 3-in-1 extension directories (`plugin.mjs` + `mcp.json` + `SKILL.md`).
- */
-export async function loadMegrezPluginDir(
-  ctx: Context,
-  dir: string,
-): Promise<ForkScope | undefined> {
-  const absDir = path.resolve(expandHomePath(dir));
-
-  const mcpPath = path.join(absDir, "mcp.json");
-  if (existsSync(mcpPath)) {
-    const parsed = JSON.parse(await readFile(mcpPath, "utf8")) as {
-      mcpServers?: Record<string, McpServerConfig>;
-    };
-    if (parsed.mcpServers && Object.keys(parsed.mcpServers).length > 0) {
-      const servers = parsed.mcpServers;
-      ctx.inject(["mizar"], (scope) => {
-        scope.mizar.mcp.setPluginServers(absDir, servers);
-        scope.effect(() => () => { scope.mizar.mcp.removePluginServers(absDir); });
-      });
-    }
-  }
-
-  let fork: ForkScope | undefined;
-  const entryCandidates = [
-    path.join(absDir, "lib/index.js"),
-    path.join(absDir, "dist/index.js"),
-    path.join(absDir, "plugin.mjs"),
-    path.join(absDir, "plugin.js"),
-    path.join(absDir, "index.mjs"),
-    path.join(absDir, "index.js"),
-  ];
-  if (entryCandidates.some((p) => existsSync(p))) {
-    const { plugin } = await importMegrezPlugin(absDir, absDir);
-    fork = ctx.plugin(
-      plugin as Plugin.Object<Context, Record<string, unknown>>,
-      {},
-    );
-  }
-
-  return fork;
 }

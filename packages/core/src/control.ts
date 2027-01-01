@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { chmod } from "node:fs/promises";
+import { setMaxListeners } from "node:events";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -17,6 +18,7 @@ import { controlBotConfig, listControlBots, resolveControlBot } from "./control/
 import { ControlApprovals } from "./control/approvals.js";
 import { controlTurn, streamChat } from "./control/chat.js";
 import { controlHistory, controlMemory, controlStatus, inspectGuard } from "./control/queries.js";
+import type { WorkCommand } from "./team-tools.js";
 
 export function resolveDefaultControlSocketPath(): string {
   return path.join(resolveMegrezHome(), "control.sock");
@@ -64,6 +66,16 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body));
 }
 
+function sendUnknownShutdown(res: http.ServerResponse): void {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  res.setHeader("connection", "close");
+  sendJson(res, 503, {
+    ok: false,
+    result_unknown: true,
+    error: "服务停止，结果未确认，勿重发",
+  });
+}
+
 /**
  * Minimal local Unix-socket control plane (`~/.megrez/control.sock`, mode `0600`)
  * for the headless `megrez` CLI (`status`, `bots`, `works`, `chat`, `stop`, `steer`, `new-part`).
@@ -78,6 +90,9 @@ export class ControlService extends Service<ControlServiceConfig> {
   private server: http.Server | null = null;
   private readonly startedAtMs = Date.now();
   private readonly approvals = new ControlApprovals();
+  private readonly activeStreams = new Set<Promise<void>>();
+  private shuttingDown = false;
+  private shutdownController = new AbortController();
 
   constructor(ctx: Context, config: ControlServiceConfig = {}) {
     super(ctx, "control", false);
@@ -92,6 +107,9 @@ export class ControlService extends Service<ControlServiceConfig> {
 
   protected async start(): Promise<void> {
     if (!this.socketPath) return;
+    this.shuttingDown = false;
+    this.shutdownController = new AbortController();
+    setMaxListeners(0, this.shutdownController.signal);
     const reporter = this.ctx.health?.claim("control", this.ctx);
 
     mkdirSync(path.dirname(this.socketPath), { recursive: true });
@@ -122,18 +140,47 @@ export class ControlService extends Service<ControlServiceConfig> {
     reporter?.ok(`unix://${this.socketPath}`);
   }
 
+  private beginShutdown(): void {
+    this.shuttingDown = true;
+    this.shutdownController.abort();
+  }
+
   protected async stop(): Promise<void> {
+    this.beginShutdown();
     const server = this.server;
     this.server = null;
-    if (!server) return;
-    await Promise.race([
-      new Promise<void>((resolve) => {
+    if (server) {
+      let gracefulDone = false;
+      const closed = new Promise<void>((resolve) => {
         server.close(() => resolve());
+      });
+      server.closeIdleConnections?.();
+      const active = Array.from(this.activeStreams);
+      const streamsDone = Promise.allSettled(active).then(() => {
         server.closeIdleConnections?.();
+      });
+      const graceful = Promise.all([closed, streamsDone]).then(() => {
+        gracefulDone = true;
+      });
+      await Promise.race([
+        graceful,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          timer.unref?.();
+        }),
+      ]);
+      if (!gracefulDone) {
         server.closeAllConnections?.();
-      }),
-      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-    ]);
+        await Promise.race([
+          closed,
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 200);
+            timer.unref?.();
+          }),
+        ]);
+      }
+      this.activeStreams.clear();
+    }
     if (this.socketPath && existsSync(this.socketPath)) {
       try {
         unlinkSync(this.socketPath);
@@ -155,6 +202,10 @@ export class ControlService extends Service<ControlServiceConfig> {
     const route = `${method} ${pathname}`;
     const ok = (body: unknown) => sendJson(res, 200, body);
     const fail = (status: number, error: string) => sendJson(res, status, { ok: false, error });
+    if (this.shuttingDown) {
+      res.setHeader("connection", "close");
+      return fail(503, "Service is shutting down");
+    }
     try {
       switch (route) {
         case "POST /approval": {
@@ -166,8 +217,80 @@ export class ControlService extends Service<ControlServiceConfig> {
           return ok(await controlStatus(ctx, this.startedAtMs));
         case "GET /bots":
           return ok(await listControlBots(ctx));
-        case "GET /works":
+        case "GET /works": {
+          const id = new URLSearchParams(query).get("id")?.trim();
+          if (id) {
+            const work = ctx.team?.coordination.getWork(id) ?? null;
+            if (!work) return fail(404, `Work not found: ${id}`);
+            return ok({ ok: true, work });
+          }
           return ok({ ok: true, works: ctx.team?.coordination.listAllOpenWorks() ?? [] });
+        }
+        case "POST /works": {
+          const body = await readJsonBody(req);
+          if (this.shuttingDown) {
+            res.setHeader("connection", "close");
+            return fail(503, "Service is shutting down");
+          }
+          const rawAction = typeof body.action === "string" ? body.action.trim() : "";
+          if (rawAction !== "delegate" && rawAction !== "answer" && rawAction !== "cancel") {
+            return fail(400, "action must be delegate, answer, or cancel");
+          }
+          const allowedFields =
+            rawAction === "delegate"
+              ? ["action", "from", "to", "goal", "roomId"]
+              : rawAction === "answer"
+                ? ["action", "from", "workId", "attemptId", "answer"]
+                : ["action", "from", "workId", "attemptId", "reason"];
+          const unknownFields = Object.keys(body).filter((key) => !allowedFields.includes(key));
+          if (unknownFields.length > 0) {
+            return fail(400, `Unsupported field(s): ${unknownFields.join(", ")}`);
+          }
+          const field = (key: string, required = false): string | undefined => {
+            const value = body[key];
+            if (value === undefined) {
+              if (required) throw new Error(`${key} is required`);
+              return undefined;
+            }
+            if (typeof value !== "string") throw new Error(`${key} must be a string`);
+            const trimmed = value.trim();
+            if (!trimmed) {
+              if (required) throw new Error(`${key} is required`);
+              return undefined;
+            }
+            return trimmed;
+          };
+          const from = field("from", true)!;
+          let input: WorkCommand;
+          if (rawAction === "delegate") {
+            const roomId = body.roomId === undefined ? undefined : field("roomId", true)!;
+            input = {
+              action: "delegate",
+              to: field("to", true)!,
+              goal: field("goal", true)!,
+              ...(roomId !== undefined ? { roomId } : {}),
+            };
+          } else if (rawAction === "answer") {
+            input = {
+              action: "answer",
+              workId: field("workId", true)!,
+              attemptId: field("attemptId", true)!,
+              answer: field("answer", true)!,
+            };
+          } else {
+            const reason = field("reason");
+            input = {
+              action: "cancel",
+              workId: field("workId", true)!,
+              attemptId: field("attemptId", true)!,
+              ...(reason !== undefined ? { reason } : {}),
+            };
+          }
+          const team = ctx.team;
+          if (!team) return fail(404, "Team service disabled.");
+          const work = await team.runWorkCommand(from, input);
+          return ok({ ok: true, work });
+        }
         case "GET /teams":
           return ok({ ok: true, teams: await collectTeams(ctx, () => resolveControlBot(ctx)) });
         case "GET /history":
@@ -204,11 +327,13 @@ export class ControlService extends Service<ControlServiceConfig> {
             });
             return ok({ ok: true, botId: bot.id, lifelineKey: key, ...next });
           }
+          if (pathname === "/steer") {
+            const result = await ctx.lifeline.steer(dmKey, text, { platform: "cli" });
+            return ok({ ok: result.accepted === true, botId: bot.id, ...result });
+          }
           const result = pathname === "/stop"
             ? await ctx.lifeline.stopTurn(dmKey, { clearQueue: Boolean(body.clearQueue) })
-            : pathname === "/steer"
-              ? await ctx.lifeline.steer(dmKey, text, { platform: "cli" })
-              : await ctx.lifeline.followup({ ...controlTurn(ctx, bot), input: text });
+            : await ctx.lifeline.followup({ ...controlTurn(ctx, bot), input: text });
           return ok({ ok: true, botId: bot.id, ...result });
         }
         case "POST /guard/test": {
@@ -220,12 +345,46 @@ export class ControlService extends Service<ControlServiceConfig> {
         case "POST /federation/rpc": {
           if (!ctx.federation) return fail(404, "Federation service disabled.");
           const body = await readJsonBody(req);
+          if (this.shuttingDown) {
+            sendUnknownShutdown(res);
+            return;
+          }
           const rpcMethod = String(body.method ?? "").trim();
           if (!rpcMethod) return fail(400, "method is required");
           const params = body.params && typeof body.params === "object" ? body.params as Record<string, unknown> : {};
-          return ok({ ok: true, result: await ctx.federation.handleIncomingPeerRpc(rpcMethod, params) });
+          const rpcPromise = ctx.federation.handleIncomingPeerRpc(rpcMethod, params);
+          const signal = this.shutdownController.signal;
+          let onAbort: (() => void) | null = null;
+          const abortPromise = new Promise<{ shutdown: true }>((resolve) => {
+            if (signal.aborted) {
+              resolve({ shutdown: true });
+              return;
+            }
+            onAbort = () => resolve({ shutdown: true });
+            signal.addEventListener("abort", onAbort, { once: true });
+          });
+          const settled = rpcPromise.then(
+            (result) => ({ shutdown: false as const, ok: true as const, result }),
+            (error: unknown) => ({ shutdown: false as const, ok: false as const, error }),
+          );
+          let outcome:
+            | { shutdown: true }
+            | { shutdown: false; ok: true; result: unknown }
+            | { shutdown: false; ok: false; error: unknown };
+          try {
+            outcome = await Promise.race([settled, abortPromise]);
+          } finally {
+            if (onAbort) signal.removeEventListener("abort", onAbort);
+          }
+          if (outcome.shutdown) {
+            sendUnknownShutdown(res);
+            return;
+          }
+          if (!outcome.ok) throw outcome.error;
+          return ok({ ok: true, result: outcome.result });
         }
         case "POST /shutdown":
+          this.beginShutdown();
           res.setHeader("connection", "close");
           ok({ ok: true, shuttingDown: true });
           setImmediate(() => {
@@ -234,9 +393,24 @@ export class ControlService extends Service<ControlServiceConfig> {
           });
           return;
         case "POST /chat":
-        case "POST /resume":
-          await streamChat(ctx, res, await readJsonBody(req), pathname === "/resume", this.approvals);
+        case "POST /resume": {
+          const body = await readJsonBody(req);
+          const stream = streamChat(
+            ctx,
+            res,
+            body,
+            pathname === "/resume",
+            this.approvals,
+            this.shutdownController.signal,
+          );
+          this.activeStreams.add(stream);
+          try {
+            await stream;
+          } finally {
+            this.activeStreams.delete(stream);
+          }
           return;
+        }
         default:
           return fail(404, `Unknown route ${route}`);
       }

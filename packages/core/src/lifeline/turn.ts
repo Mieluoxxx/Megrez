@@ -3,6 +3,7 @@ import type { Context } from "cordis";
 import type { ActiveSessionMeta } from "../agent/session-context.js";
 import type { LifelineTurnRequest, LifelineTurnResult } from "../lifeline.js";
 import type { CombinedSessionHooks, LifelineTurnHookContext } from "../session-hooks.js";
+import { hasValidChiefAppointment, isAppointedChief } from "../hooks.js";
 
 export interface TurnModel {
   provider?: string;
@@ -20,13 +21,8 @@ export function isSessionNotFoundError(err: unknown): boolean {
   return /\bsession(?:\s+[\w.:-]+)?\s+not\s+found\b|\bunknown\s+session\b/i.test(msg);
 }
 
-function turnHookContext(
-  ctx: Context,
-  sessionId: string,
-  req: LifelineTurnRequest,
-  resume: boolean,
-): LifelineTurnHookContext {
-  const triggerSource =
+function resolveTriggerSource(req: LifelineTurnRequest) {
+  return (
     req.triggerSource ??
     (req.platform === "schedule"
       ? "schedule"
@@ -36,7 +32,17 @@ function turnHookContext(
           ? "system"
           : req.isGroup
             ? "room"
-            : "user");
+            : "user")
+  );
+}
+
+function turnHookContext(
+  ctx: Context,
+  sessionId: string,
+  req: LifelineTurnRequest,
+  resume: boolean,
+): LifelineTurnHookContext {
+  const triggerSource = resolveTriggerSource(req);
   return {
     sessionId,
     lifelineKey: req.lifelineKey,
@@ -69,6 +75,75 @@ interface TurnAttempt {
   userId?: string;
 }
 
+const chiefAuthorityByRequest = new WeakMap<
+  LifelineTurnRequest,
+  ActiveSessionMeta["chiefAuthority"] | null
+>();
+
+function turnChiefAuthority(
+  ctx: Context,
+  attempt: TurnAttempt,
+  triggerSource: ReturnType<typeof resolveTriggerSource>,
+  delegationRole: ActiveSessionMeta["delegationRole"],
+): ActiveSessionMeta["chiefAuthority"] | undefined {
+  const { req } = attempt;
+  if (chiefAuthorityByRequest.has(req)) {
+    return chiefAuthorityByRequest.get(req) ?? undefined;
+  }
+  if (!attempt.canRetry || attempt.resume) {
+    chiefAuthorityByRequest.set(req, null);
+    return undefined;
+  }
+  const resolved = resolveChiefAuthority(ctx, req, triggerSource, attempt.resume, delegationRole);
+  chiefAuthorityByRequest.set(req, resolved ?? null);
+  return resolved;
+}
+
+function resolveChiefAuthority(
+  ctx: Context,
+  req: LifelineTurnRequest,
+  triggerSource: ReturnType<typeof resolveTriggerSource>,
+  resume: boolean,
+  delegationRole: ActiveSessionMeta["delegationRole"],
+): ActiveSessionMeta["chiefAuthority"] | undefined {
+  if (resume || req.isGroup || req.isOwner !== true || triggerSource !== "user") return undefined;
+  if (delegationRole || req.delegatedWorkId || req.delegatedAttemptId) return undefined;
+  if ((req.delegationDepth ?? 0) > 0 || req.verifyMode === true) return undefined;
+  if (
+    req.platform === "hc" ||
+    req.platform === "schedule" ||
+    req.platform === "federation" ||
+    req.platform === "team" ||
+    req.platform === "verify"
+  ) return undefined;
+  const team = ctx.team;
+  const federation = ctx.federation;
+  if (!team || !federation) return undefined;
+  const appointment = {
+    activeButlerAddress: federation.activeButlerAddress,
+    activeButlerUuid: federation.activeButlerUuid,
+    butlerEpoch: federation.butlerEpoch,
+  };
+  if (!hasValidChiefAppointment(appointment)) return undefined;
+  const hostId = federation.hostId?.trim();
+  const activeUuid = federation.activeButlerUuid?.trim();
+  const epoch = federation.butlerEpoch;
+  if (!hostId || !activeUuid || !Number.isInteger(epoch) || epoch <= 0) return undefined;
+  if (team.isMainBot(req.bot.id) !== true) return undefined;
+  const currentBot = team.getBot(req.bot.id);
+  if (!currentBot) return undefined;
+  const currentUuid = currentBot.uuid?.trim();
+  const requestUuid = req.bot.uuid?.trim();
+  if (
+    !currentUuid ||
+    !requestUuid ||
+    currentUuid.toLowerCase() !== activeUuid.toLowerCase() ||
+    requestUuid.toLowerCase() !== activeUuid.toLowerCase()
+  ) return undefined;
+  if (!isAppointedChief(`${currentBot.id}@${hostId}`, currentUuid, appointment)) return undefined;
+  return { uuid: activeUuid, epoch };
+}
+
 export async function beginTurn(
   ctx: Context,
   attempt: TurnAttempt,
@@ -76,7 +151,28 @@ export async function beginTurn(
   attached: Set<string>,
 ) {
   const { req, sessionId, resume } = attempt;
-  const scope = { ...attempt.discovery, disabledTools: new Set(attempt.discovery.disabledTools) };
+  const delegationRole: ActiveSessionMeta["delegationRole"] =
+    req.delegatedWorkId && req.delegatedAttemptId
+      ? "executor"
+      : req.triggerSource === "peer" &&
+          req.systemReminderSource === "delegation" &&
+          !req.delegatedWorkId &&
+          (req.delegationDepth ?? 0) < 1
+        ? "responder"
+        : undefined;
+  const triggerSource = resolveTriggerSource(req);
+  const chiefAuthority = turnChiefAuthority(ctx, attempt, triggerSource, delegationRole);
+  const { chiefAuthority: _ignoredChiefAuthority, ...discovery } = attempt.discovery;
+  const scope = {
+    ...discovery,
+    disabledTools: new Set(attempt.discovery.disabledTools),
+    ...(req.verifyMode === true || req.triggerSource === "verify" ? { verifyMode: true } : {}),
+    ...(req.delegationDepth !== undefined ? { delegationDepth: req.delegationDepth } : {}),
+    ...(req.delegatedAttemptId !== undefined ? { delegatedAttemptId: req.delegatedAttemptId } : {}),
+    ...(req.accountId !== undefined ? { accountId: req.accountId } : {}),
+    ...(delegationRole ? { delegationRole } : {}),
+    ...(chiefAuthority ? { chiefAuthority } : {}),
+  };
   ctx.sessionContext.set(req.bot.engine ?? "mizar", sessionId, {
     ...scope,
     platform: req.platform,
@@ -86,6 +182,8 @@ export async function beginTurn(
     lifelineKey: req.lifelineKey,
     roomId: req.roomId,
     delegatedWorkId: req.delegatedWorkId,
+    delegatedAttemptId: req.delegatedAttemptId,
+    accountId: req.accountId,
     scheduleId: req.scheduleId,
     scheduleRunId: req.scheduleRunId,
   });

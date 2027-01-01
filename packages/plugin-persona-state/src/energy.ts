@@ -85,6 +85,19 @@ export class EnergyTracker {
     cfg: EnergyConfig = {},
     timezone?: string,
   ) {
+    for (const key of [
+      "dayRecoveryPerMin",
+      "nightRecoveryPerMin",
+      "normalCost",
+      "lateNightExtraCost",
+      "harassmentExtraCost",
+    ]) {
+      if (Object.prototype.hasOwnProperty.call(cfg, key)) {
+        throw new Error(
+          `Energy config "${key}" has been removed and is rejected; use debtDecayPerMin, maxDebt, baseTurnDebt, longReplyDebt, harassmentDebt.`,
+        );
+      }
+    }
     this.enabled = cfg.enabled !== false;
     this.timezone = timezone;
     this.debtDecayPerMin = Math.max(0.1, cfg.debtDecayPerMin ?? 0.8);

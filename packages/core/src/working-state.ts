@@ -26,6 +26,7 @@ export interface WorkingStateEntry {
   rev: number;
   createdAt: number;
   updatedAt: number;
+  deleted?: boolean;
 }
 
 export interface WorkingStateServiceConfig {
@@ -85,6 +86,10 @@ export class WorkingStateStore {
       CREATE INDEX IF NOT EXISTS idx_ws_bot_lifeline
         ON working_state_entries(bot_id, lifeline_key, rev);
     `);
+    try {
+      this.db.exec("ALTER TABLE working_state_entries ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
+    } catch {
+    }
   }
 
   close(): void {
@@ -98,7 +103,7 @@ export class WorkingStateStore {
   }
 
   private hydrate(row: Record<string, unknown>): WorkingStateEntry {
-    return {
+    const entry: WorkingStateEntry = {
       id: String(row.id),
       botId: String(row.bot_id),
       lifelineKey: String(row.lifeline_key),
@@ -108,6 +113,8 @@ export class WorkingStateStore {
       createdAt: Number(row.created_at ?? 0),
       updatedAt: Number(row.updated_at ?? 0),
     };
+    if (Number(row.deleted ?? 0) === 1) entry.deleted = true;
+    return entry;
   }
 
   getMaxRev(botId: string, lifelineKey: string): number {
@@ -133,21 +140,34 @@ export class WorkingStateStore {
     if (!content) throw new Error("working_state content cannot be empty");
     const category = normalizeCategory(input.category);
     const id = input.id?.trim() || `ws_${crypto.randomBytes(4).toString("hex")}`;
+    const existing = this.db
+      .prepare("SELECT bot_id, lifeline_key FROM working_state_entries WHERE id = ?")
+      .get(id) as { bot_id?: string; lifeline_key?: string } | undefined;
+    if (
+      existing &&
+      (String(existing.bot_id) !== input.botId ||
+        String(existing.lifeline_key) !== input.lifelineKey)
+    ) {
+      throw new Error(`Working state entry "${id}" belongs to another scope`);
+    }
     const nextRev = this.getMaxRev(input.botId, input.lifelineKey) + 1;
     this.db
       .prepare(
-        `INSERT INTO working_state_entries (id, bot_id, lifeline_key, category, content, rev, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO working_state_entries (id, bot_id, lifeline_key, category, content, rev, created_at, updated_at, deleted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
          ON CONFLICT(id) DO UPDATE SET
            category = excluded.category,
            content = excluded.content,
            rev = excluded.rev,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           deleted = 0`,
       )
       .run(id, input.botId, input.lifelineKey, category, content, nextRev, now, now);
     const row = this.db
-      .prepare("SELECT * FROM working_state_entries WHERE id = ?")
-      .get(id) as Record<string, unknown>;
+      .prepare(
+        "SELECT * FROM working_state_entries WHERE id = ? AND bot_id = ? AND lifeline_key = ?",
+      )
+      .get(id, input.botId, input.lifelineKey) as Record<string, unknown>;
     return this.hydrate(row);
   }
 
@@ -155,7 +175,7 @@ export class WorkingStateStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM working_state_entries
-         WHERE bot_id = ? AND lifeline_key = ?
+         WHERE bot_id = ? AND lifeline_key = ? AND deleted = 0
          ORDER BY rev ASC`,
       )
       .all(botId, lifelineKey) as Array<Record<string, unknown>>;
@@ -173,20 +193,50 @@ export class WorkingStateStore {
     return rows.map((r) => this.hydrate(r));
   }
 
-  remove(id: string): boolean {
+  remove(id: string, botId?: string, lifelineKey?: string): boolean {
+    if (!botId || !lifelineKey) {
+      throw new Error("Removing a working state entry requires botId, lifelineKey, and id.");
+    }
+    const row = this.db
+      .prepare(
+        "SELECT rev FROM working_state_entries WHERE id = ? AND bot_id = ? AND lifeline_key = ? AND deleted = 0",
+      )
+      .get(id, botId, lifelineKey) as { rev?: number } | undefined;
+    if (!row) return false;
+    const nextRev = this.getMaxRev(botId, lifelineKey) + 1;
     const res = this.db
-      .prepare("DELETE FROM working_state_entries WHERE id = ?")
-      .run(id);
+      .prepare(
+        `UPDATE working_state_entries
+         SET deleted = 1, rev = ?, updated_at = ?
+         WHERE id = ? AND bot_id = ? AND lifeline_key = ? AND deleted = 0`,
+      )
+      .run(nextRev, Date.now(), id, botId, lifelineKey);
     return Number(res.changes ?? 0) > 0;
   }
 
   clearScope(botId: string, lifelineKey: string): number {
-    const res = this.db
+    const rows = this.db
       .prepare(
-        "DELETE FROM working_state_entries WHERE bot_id = ? AND lifeline_key = ?",
+        "SELECT id FROM working_state_entries WHERE bot_id = ? AND lifeline_key = ? AND deleted = 0 ORDER BY rev ASC",
       )
-      .run(botId, lifelineKey);
-    return Number(res.changes ?? 0);
+      .all(botId, lifelineKey) as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    let nextRev = this.getMaxRev(botId, lifelineKey) + 1;
+    const now = Date.now();
+    const update = this.db.prepare(
+      `UPDATE working_state_entries
+       SET deleted = 1, rev = ?, updated_at = ?
+       WHERE id = ? AND bot_id = ? AND lifeline_key = ? AND deleted = 0`,
+    );
+    let cleared = 0;
+    for (const row of rows) {
+      const res = update.run(nextRev, now, row.id, botId, lifelineKey);
+      if (Number(res.changes ?? 0) > 0) {
+        cleared += 1;
+        nextRev += 1;
+      }
+    }
+    return cleared;
   }
 }
 
@@ -214,6 +264,12 @@ export function renderWorkingStateLedger(
     if (groups[cat].length === 0) continue;
     lines.push(`## ${label}`);
     for (const item of groups[cat]) {
+      if (item.deleted) {
+        if (tag === "working_state_delta") {
+          lines.push(`- [${item.id}] (removed) ${item.content}`);
+        }
+        continue;
+      }
       lines.push(`- [${item.id}] ${item.content}`);
     }
   }
@@ -259,19 +315,25 @@ export class WorkingStateService extends Service<WorkingStateServiceConfig> {
     this.store.close();
   }
 
+  private sessionDomainKey(sessionId: string, botId: string, lifelineKey: string): string {
+    return JSON.stringify([sessionId, botId, lifelineKey]);
+  }
+
   private registerSessionHook(): void {
     const hook: LifelineSessionHook = {
       id: "working-state:session-hook",
       beforeTurn: (ctx) => {
+        if (!ctx.bot?.id || !ctx.lifelineKey) return null;
         const currentRev = this.store.getMaxRev(ctx.bot.id, ctx.lifelineKey);
         if (currentRev === 0) return null;
-        const lastRev = this.lastInjectedRevBySession.get(ctx.sessionId) ?? 0;
+        const domainKey = this.sessionDomainKey(ctx.sessionId, ctx.bot.id, ctx.lifelineKey);
+        const lastRev = this.lastInjectedRevBySession.get(domainKey) ?? 0;
         if (currentRev <= lastRev) return null;
         const entries =
           lastRev === 0
             ? this.store.list(ctx.bot.id, ctx.lifelineKey)
             : this.store.listSinceRev(ctx.bot.id, ctx.lifelineKey, lastRev);
-        this.lastInjectedRevBySession.set(ctx.sessionId, currentRev);
+        this.lastInjectedRevBySession.set(domainKey, currentRev);
         const block = renderWorkingStateLedger(
           entries,
           lastRev === 0 ? "working_state" : "working_state_delta",
@@ -282,6 +344,7 @@ export class WorkingStateService extends Service<WorkingStateServiceConfig> {
         };
       },
       beforeHandoff: (ctx) => {
+        if (!ctx.bot?.id || !ctx.lifelineKey) return null;
         const entries = this.store.list(ctx.bot.id, ctx.lifelineKey);
         return renderWorkingStateLedger(entries, "working_state");
       },
@@ -290,6 +353,18 @@ export class WorkingStateService extends Service<WorkingStateServiceConfig> {
   }
 
   private async registerBotTools(): Promise<void> {
+    const resolveDomain = (
+      tctx: { botId?: string; lifelineKey?: string },
+    ): { botId: string; lifelineKey: string } | null => {
+      const botId = tctx.botId?.trim();
+      const lifelineKey = tctx.lifelineKey?.trim();
+      if (!botId || !lifelineKey) return null;
+      return { botId, lifelineKey };
+    };
+    const missingDomain = JSON.stringify({
+      ok: false,
+      error: "Missing trusted working-state domain context (botId and lifelineKey required).",
+    });
     const tools = [
       {
         name: "working_state_set",
@@ -313,8 +388,9 @@ export class WorkingStateService extends Service<WorkingStateServiceConfig> {
           args: Record<string, unknown>,
           tctx: { botId?: string; lifelineKey?: string },
         ) => {
-          const botId = tctx.botId || "chief";
-          const lifelineKey = tctx.lifelineKey || `dm:${botId}`;
+          const domain = resolveDomain(tctx);
+          if (!domain) return missingDomain;
+          const { botId, lifelineKey } = domain;
           const entry = this.store.upsert(
             {
               id: typeof args.id === "string" ? args.id : undefined,
@@ -343,12 +419,13 @@ export class WorkingStateService extends Service<WorkingStateServiceConfig> {
           args: Record<string, unknown>,
           tctx: { botId?: string; lifelineKey?: string },
         ) => {
+          const domain = resolveDomain(tctx);
+          if (!domain) return missingDomain;
+          const { botId, lifelineKey } = domain;
           const id = typeof args.id === "string" ? args.id.trim() : "";
           if (id) {
-            return JSON.stringify({ ok: this.store.remove(id), id });
+            return JSON.stringify({ ok: this.store.remove(id, botId, lifelineKey), id });
           }
-          const botId = tctx.botId || "chief";
-          const lifelineKey = tctx.lifelineKey || `dm:${botId}`;
           return JSON.stringify({
             ok: true,
             cleared: this.store.clearScope(botId, lifelineKey),
@@ -365,8 +442,9 @@ export class WorkingStateService extends Service<WorkingStateServiceConfig> {
           _args: Record<string, unknown>,
           tctx: { botId?: string; lifelineKey?: string },
         ) => {
-          const botId = tctx.botId || "chief";
-          const lifelineKey = tctx.lifelineKey || `dm:${botId}`;
+          const domain = resolveDomain(tctx);
+          if (!domain) return missingDomain;
+          const { botId, lifelineKey } = domain;
           return JSON.stringify(
             { items: this.store.list(botId, lifelineKey) },
             null,

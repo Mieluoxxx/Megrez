@@ -599,9 +599,6 @@ export class HcEventBridgeService extends Service {
       localHostId: this.hostId,
     });
 
-    if (transition.settleWork) {
-      this.settleLinkedWork(transition.settleWork);
-    }
     if (transition.notify) {
       void this.dispatchNotification(transition.notify).catch((err) => {
         logger.debug(
@@ -711,26 +708,6 @@ export class HcEventBridgeService extends Service {
     return prev;
   }
 
-  private settleLinkedWork(work: {
-    workId: string;
-    status: "completed" | "failed";
-    summary: string;
-  }): void {
-    const coord = this.ctx.team?.coordination;
-    if (!coord) return;
-    try {
-      const existing = coord.getWork(work.workId);
-      if (!existing || (existing.status !== "open" && existing.status !== "waiting_ask")) {
-        return;
-      }
-      coord.settleWork(work.workId, work.status, work.summary);
-    } catch (err) {
-      logger.debug(
-        `Failed to settle work ${work.workId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
   private async readTerminalTail(address: string): Promise<string | null> {
     if (this.readTailOverride) {
       return this.readTailOverride(address).catch(() => null);
@@ -782,7 +759,7 @@ export class HcEventBridgeService extends Service {
           channelId: `dm:${bot.id}`,
           userId: "hc-events",
           userName: `hc:${ev.name || ev.address}`,
-          isOwner: true,
+          isOwner: false,
           terminal: ev.address,
           workId: ev.workId,
           eventKind: ev.kind,
@@ -819,7 +796,6 @@ export class HcEventBridgeService extends Service {
       name?: string;
       cwd?: string;
       on?: string;
-      goal?: string;
       keep?: boolean;
       rm?: boolean;
       notify?: boolean;
@@ -856,10 +832,6 @@ export class HcEventBridgeService extends Service {
               type: "string",
               description: "Optional remote Herdr machine name (e.g. `worker-1`, `worker-2`, `host-b`).",
             },
-            goal: {
-              type: "string",
-              description: "Concise task summary recorded in `megrez works`.",
-            },
             keep: {
               type: "boolean",
               description: "Recover terminal in place across disconnects (`hc run --keep`).",
@@ -890,15 +862,17 @@ export class HcEventBridgeService extends Service {
             ? args.command.join(" ")
             : String(args.command || "");
           let workId: string | null = null;
+          let workAttemptId: string | null = null;
           if (this.ctx.team?.coordination) {
             const work = this.ctx.team.coordination.createWork({
               callerBotId: callerBot?.id ?? callerBotId,
               calleeBotId: `hc:${args.name?.trim() || (args.on ? `${args.on}:worker` : "worker")}`,
               callerLifelineKey: `dm:${callerBot?.id ?? callerBotId}`,
-              goal: (args.goal?.trim() || cmdPreview).slice(0, 500),
+              goal: cmdPreview.slice(0, 500),
               deliverTo: "me",
             });
             workId = work.id;
+            workAttemptId = work.attemptId ?? null;
           }
 
           const argv = buildHcSpawnArgs({
@@ -943,14 +917,15 @@ export class HcEventBridgeService extends Service {
               2,
             );
           } catch (err) {
-            if (workId && this.ctx.team?.coordination) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (workId && workAttemptId && this.ctx.team?.coordination) {
               this.ctx.team.coordination.settleWork(
                 workId,
                 "failed",
-                err instanceof Error ? err.message : String(err),
+                msg,
+                workAttemptId,
               );
             }
-            const msg = err instanceof Error ? err.message : String(err);
             return `Error spawning hc child terminal: ${msg}`;
           }
         },

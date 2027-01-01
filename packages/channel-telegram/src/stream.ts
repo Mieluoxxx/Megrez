@@ -13,6 +13,7 @@ export interface TelegramStreamResponderOptions {
   editIntervalMs?: number;
   showToolStatus?: boolean;
   onLog?: (msg: string) => void;
+  assertConnected?: () => void;
 }
 
 export class TelegramStreamResponder {
@@ -23,6 +24,7 @@ export class TelegramStreamResponder {
   private readonly editIntervalMs: number;
   private readonly showToolStatus: boolean;
   private readonly onLog?: (msg: string) => void;
+  private readonly assertConnected?: () => void;
 
   private typingTimer: NodeJS.Timeout | null = null;
   private flushTimer: NodeJS.Timeout | null = null;
@@ -42,6 +44,7 @@ export class TelegramStreamResponder {
     this.editIntervalMs = opts.editIntervalMs ?? 700;
     this.showToolStatus = opts.showToolStatus ?? true;
     this.onLog = opts.onLog;
+    this.assertConnected = opts.assertConnected;
 
     this.startTypingHeartbeat();
   }
@@ -66,6 +69,7 @@ export class TelegramStreamResponder {
 
   private async sendTypingOnce(): Promise<void> {
     try {
+      this.assertConnected?.();
       await this.api.sendChatAction(
         this.chatId,
         "typing",
@@ -155,11 +159,12 @@ export class TelegramStreamResponder {
     await this.upsertCurrentMessage(text);
   }
 
-  private async upsertCurrentMessage(text: string): Promise<void> {
+  private async upsertCurrentMessage(text: string): Promise<boolean> {
     const normalized = text.trimEnd();
-    if (!normalized || normalized === this.lastSentText) return;
+    if (!normalized || normalized === this.lastSentText) return true;
 
     try {
+      this.assertConnected?.();
       if (this.currentMessageId === null) {
         this.stopTypingHeartbeat();
         const sent = await this.api.sendMessage(this.chatId, normalized, {
@@ -185,8 +190,16 @@ export class TelegramStreamResponder {
         );
         this.lastSentText = normalized;
       }
+      return true;
     } catch (err) {
+      if (
+        err instanceof GrammyError &&
+        err.description.toLowerCase().includes("message is not modified")
+      ) {
+        return true;
+      }
       this.handleTelegramApiError(err);
+      return false;
     }
   }
 
@@ -205,8 +218,8 @@ export class TelegramStreamResponder {
     this.onLog?.(`[telegram] message update failed: ${String(err)}`);
   }
 
-  async finish(finalText: string): Promise<void> {
-    if (this.finished) return;
+  async finish(finalText: string): Promise<boolean> {
+    if (this.finished) return false;
     this.finished = true;
     this.stopTypingHeartbeat();
     if (this.flushTimer) {
@@ -217,30 +230,31 @@ export class TelegramStreamResponder {
     await this.flushQueue;
 
     const cleanFinal = finalText.trim() || this.currentText.trim();
-    if (!cleanFinal) return;
+    if (!cleanFinal) return false;
 
     const chunks = splitTelegramMessage(cleanFinal, 4000);
-    if (chunks.length === 0) return;
+    if (chunks.length === 0) return false;
+    let delivered = true;
 
     if (this.currentMessageId !== null) {
-      // If we already streamed into one message, finalize it with the first remaining chunk.
-      await this.upsertCurrentMessage(chunks[0]!);
+      if (!(await this.upsertCurrentMessage(chunks[0]!))) delivered = false;
       for (let i = 1; i < chunks.length; i++) {
         this.currentMessageId = null;
         this.lastSentText = "";
-        await this.upsertCurrentMessage(chunks[i]!);
+        if (!(await this.upsertCurrentMessage(chunks[i]!))) delivered = false;
       }
-      return;
+      return delivered;
     }
 
     for (const chunk of chunks) {
       this.currentMessageId = null;
       this.lastSentText = "";
-      await this.upsertCurrentMessage(chunk);
+      if (!(await this.upsertCurrentMessage(chunk))) delivered = false;
     }
+    return delivered;
   }
 
-  async sendTextDirect(text: string): Promise<void> {
+  async sendTextDirect(text: string): Promise<boolean> {
     this.stopTypingHeartbeat();
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
@@ -249,12 +263,14 @@ export class TelegramStreamResponder {
     this.finished = true;
     await this.flushQueue;
 
+    let delivered = true;
     const chunks = splitTelegramMessage(text.trim(), 4000);
     for (const chunk of chunks) {
       this.currentMessageId = null;
       this.lastSentText = "";
-      await this.upsertCurrentMessage(chunk);
+      if (!(await this.upsertCurrentMessage(chunk))) delivered = false;
     }
+    return delivered;
   }
 
   async sendError(message: string): Promise<void> {

@@ -68,29 +68,42 @@ export class McpConfigManager {
     autoEnableCodemode: boolean;
   }> {
     const merged: Record<string, McpServerConfig> = {};
+    const sources = new Map<string, string>();
     let autoEnableCodemode = true;
+    const addSource = (
+      source: string,
+      servers: Record<string, McpServerConfig> | undefined,
+    ) => {
+      if (!servers) return;
+      for (const [name, config] of Object.entries(servers)) {
+        const existing = sources.get(name);
+        if (existing && existing !== source) {
+          throw new Error(
+            `MCP server "${name}" is defined by conflicting sources: ${existing} and ${source}`,
+          );
+        }
+        sources.set(name, source);
+        merged[name] = config;
+      }
+    };
 
-    const candidateFiles = [
-      path.join(this.opts.workspace, ".mizar/mcp.json"),
-      path.join(this.opts.workspace, ".megrez/mcp.json"),
-    ];
-    for (const file of candidateFiles) {
-      const parsed = await this.readConfigFile(file);
-      if (!parsed) continue;
+    const file = path.join(this.opts.workspace, ".mizar/mcp.json");
+    const parsed = await this.readConfigFile(file);
+    if (parsed) {
       if (parsed.autoEnableCodemode !== undefined) {
         autoEnableCodemode = parsed.autoEnableCodemode;
       }
-      if (parsed.mcpServers) {
-        Object.assign(merged, parsed.mcpServers);
-      }
+      addSource(file, parsed.mcpServers);
     }
 
-    for (const servers of this.pluginServers.values()) {
-      Object.assign(merged, servers);
+    for (const [pluginId, servers] of this.pluginServers.entries()) {
+      addSource(`plugin:${pluginId}`, servers);
     }
+    const programmatic: Record<string, McpServerConfig> = {};
     for (const [name, cfg] of this.programmaticServers.entries()) {
-      merged[name] = cfg;
+      programmatic[name] = cfg;
     }
+    addSource("programmatic", programmatic);
 
     return { servers: merged, autoEnableCodemode };
   }

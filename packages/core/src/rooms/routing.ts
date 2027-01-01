@@ -1,25 +1,31 @@
-import type { FederatedRoomMessage, FederatedRoomRecord } from "../federation.js";
+import type { FederatedRoomRecord } from "../federation.js";
 
-export function mentionedMembers(
+export function resolveRoomTargets(
   room: FederatedRoomRecord,
   text: string,
-  botIdOf: (member: string) => string,
+  explicit?: string[],
 ): string[] {
-  const mentions = new Set<string>();
-  for (const m of text.matchAll(/@([a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._-]+)?)/g)) {
-    const tok = m[1]!.toLowerCase();
-    for (const member of room.members) {
-      const botId = botIdOf(member);
-      if (member.toLowerCase() === tok || botId.toLowerCase() === tok) {
-        mentions.add(member);
-      }
+  const targets = new Set<string>();
+  const add = (token: string) => {
+    const key = token.toLowerCase();
+    const matches = room.members.filter((member) => {
+      const address = member.toLowerCase();
+      return address === key || address.split("@")[0] === key;
+    });
+    if (!matches.length) throw new Error("Unknown room member: @" + token);
+    if (matches.length > 1) throw new Error("Use a full address: " + matches.map((m) => "@" + m).join(" or "));
+    targets.add(matches[0]!);
+  };
+  if (explicit?.length) {
+    for (const member of explicit) add(member.trim());
+  } else {
+    for (const match of text.matchAll(/(?<![a-z0-9._%+@-])@([a-z0-9._@-]*)/gi)) {
+      const token = match[1]!.replace(/\.+$/, "");
+      if (!token) throw new Error("Choose a room member after @");
+      add(token);
     }
   }
-  return mentions.size > 0 ? [...mentions] : room.members.slice(0, 4);
-}
-
-export function recentRoomContext(messages: FederatedRoomMessage[]): string {
-  return messages
-    .map((m) => `[${m.senderName} (${m.sender})]: ${m.text.slice(0, 600)}`)
-    .join("\n");
+  if (targets.size) return [...targets];
+  if (room.steward && room.members.includes(room.steward)) return [room.steward];
+  throw new Error("Mention a member with @ or choose a room steward");
 }

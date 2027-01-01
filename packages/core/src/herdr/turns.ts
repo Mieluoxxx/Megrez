@@ -14,6 +14,9 @@ export async function submitTurn(
 ) {
   const text = String(params.text ?? "").trim();
   const mode = String(params.mode ?? "followup");
+  if (mode !== "followup" && mode !== "steer") {
+    throw new Error(`Unsupported turn mode: ${mode}`);
+  }
   const rawAttachments = Array.isArray(params.attachments ?? params.images)
     ? ((params.attachments ?? params.images) as Array<Record<string, unknown>>)
     : [];
@@ -35,11 +38,17 @@ export async function submitTurn(
 
   if (!text && images.length === 0) throw new Error("Empty message");
 
-  const wasBusy = ctx.lifeline.isBusy(targetKey);
-  if (wasBusy && mode === "steer") {
+  if (mode === "steer") {
     const res = await ctx.lifeline.steer(targetKey, text, { platform: "herdr" }, images);
-    return { ok: true, steered: res.accepted, accepted: res.accepted, reason: res.reason, message_id: res.messageId };
+    return {
+      ok: res.accepted === true,
+      steered: res.accepted === true,
+      accepted: res.accepted === true,
+      reason: res.reason,
+      message_id: res.messageId,
+    };
   }
+  const wasBusy = ctx.lifeline.isBusy(targetKey) || ctx.lifeline.getQueueLength(targetKey) > 0;
   const isolated = targetKey.startsWith("task:");
   void ctx.lifeline
     .sendTurn({

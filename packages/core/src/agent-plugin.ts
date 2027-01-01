@@ -1,8 +1,13 @@
+import { randomUUID } from "node:crypto";
+import { groupInput, relevantAmbient } from "./group-memory/input.js";
+import { channelScope } from "./group-memory/store.js";
+import type { IndexedMemoryRow } from "./memory-index.js";
+import { canonicalizeRoomId } from "./memory.js";
 import type { ImageAttachment } from "@mizar/sdk";
 import type { Context, Schema as SchemaType } from "cordis";
 
 import type { Session } from "./channel.js";
-import { h, Logger, Schema } from "./runtime.js";
+import { accountRoomId, h, Logger, Schema } from "./runtime.js";
 
 import type {
   MegrezAgentPolicyConfig,
@@ -13,7 +18,7 @@ import type {
 import { toolAccess } from "./lifeline/tool-access.js";
 import { sessionModelStatus } from "./bot-config/models.js";
 import { effortCommand, modelCommand } from "./bot-config/settings.js";
-import { resolveDefaultBot, resolveMessageRoute } from "./messaging/route.js";
+import { resolveMessageRoute } from "./messaging/route.js";
 import { createTurnSinkForSession } from "./turn-sink.js";
 
 const logger = new Logger("megrez:agent");
@@ -24,17 +29,16 @@ export const name = "megrez-agent";
 
 export const inject = {
   required: ["lifeline"],
-  optional: ["mizar", "team", "megrezMemory", "health", "http", "agy"],
+  optional: ["mizar", "team", "megrezMemory", "health", "http", "agy", "federation"],
 };
 
 export const Config: SchemaType<MegrezAgentPluginConfig> = Schema.object({
-  groupPolicy: Schema.union(["mention", "always"]).default("mention"),
   dmPolicy: Schema.union(["owner-only", "all"]).default("all"),
   allowHostToolsInGroup: Schema.boolean().default(false),
   errorReply: Schema.string().default("刚才信号有点波动，稍等再试一下吧。"),
   inputGuard: Schema.any(),
   aliases: Schema.array(String).default([]),
-  owners: Schema.array(String).default([]),
+
   blockedUsers: Schema.array(String).default([]),
   allowedUsers: Schema.array(String).default([]),
   allowedChannels: Schema.array(String).default([]),
@@ -49,7 +53,6 @@ function isBlockedUser(
   platform: string,
   userId: string | undefined,
 ): boolean {
-  if (platform === "cli") return false;
   const clean = cleanIdList(blocked);
   if (clean.length === 0 || !userId) return false;
   return clean.includes(userId) || clean.includes(`${platform}:${userId}`);
@@ -66,27 +69,26 @@ function matchAllowlist(
   return clean.includes(id) || clean.includes(`${platform}:${id}`);
 }
 
-function isOwner(
-  owners: string[] | undefined,
-  platform: string,
-  userId: string | undefined,
-): boolean {
-  return isExplicitOwner(owners, platform, userId);
-}
 
-/**
- * Strict speaker identity check for tagging `role:owner` vs `role:member`.
- * Unlike command-level `isOwner()`, when `owners` is unconfigured in IM channels,
- * random group members are NEVER elevated to `role:owner`.
- */
-export function isExplicitOwner(
-  owners: string[] | undefined,
-  platform: string,
-  userId: string | undefined,
-): boolean {
-  if (platform === "cli") return true;
-  if (!owners || owners.length === 0 || !userId) return false;
-  return owners.includes(userId) || owners.includes(`${platform}:${userId}`);
+
+function steerFailureMessage(reason?: string): string {
+  const code = reason ?? "unknown";
+  switch (code) {
+    case "idle":
+      return `No active turn is running (reason: ${code}).`;
+    case "unsupported":
+      return `This session does not support steering (reason: ${code}).`;
+    case "attachments":
+      return `This session does not support steering with attachments (reason: ${code}).`;
+    case "in_progress":
+      return `Steering is already in progress (reason: ${code}).`;
+    case "rejected":
+      return `Steering was rejected (reason: ${code}).`;
+    case "injection_failed":
+      return `Steer result unknown (reason: ${code}): 结果未知，勿重复发送。`;
+    default:
+      return `Steering failed (reason: ${code}).`;
+  }
 }
 
 export function formatSpeakerHeader(opts: {
@@ -97,9 +99,6 @@ export function formatSpeakerHeader(opts: {
   isGroup: boolean;
   isOwner: boolean;
 }): string {
-  if (opts.platform === "cli") {
-    return "[via cli · role:owner] ";
-  }
   const roleTag = opts.isOwner ? "owner" : "member";
   const label = (opts.userName || opts.userId || "user")
     .replace(/[\r\n\[\]()]/g, " ")
@@ -169,26 +168,64 @@ async function extractSessionImages(
 function resolveLifelineKey(
   session: Session,
   botId: string,
-  owners?: string[],
 ): { lifelineKey: string; isGroup: boolean; roomId?: string } {
   const isGroup = !session.isDirect;
+  const accountId = session.selfId?.trim();
+  if (!accountId) {
+    throw new Error("Missing channel account identity.");
+  }
   if (!isGroup) {
-    // Only explicit Owner shares the permanent cross-channel lifeline (`dm:<botId>`);
-    // non-owner IM DMs are strictly isolated per user so CLI/Owner history is never leaked.
-    if (isExplicitOwner(owners, session.platform, session.userId)) {
+    if (session.verifiedOwner === true) {
       return { lifelineKey: `dm:${botId}`, isGroup: false };
     }
     return {
-      lifelineKey: `dm:${session.platform}:${session.userId || session.channelId || "guest"}:${botId}`,
+      lifelineKey: `dm:${session.platform}:${accountId}:${session.userId || session.channelId || "guest"}:${botId}`,
       isGroup: false,
     };
   }
-  const groupKey = `${session.platform}:${session.guildId || session.channelId}`;
+  const channelId = session.guildId || session.channelId;
+  if (!channelId) {
+    throw new Error("Missing group channel identity.");
+  }
+  const groupKey = accountRoomId(session.platform, accountId, channelId);
+  const speaker = session.platform === "qq" ? ":speaker=" + encodeURIComponent(session.userId || session.messageId || randomUUID()) : "";
   return {
-    lifelineKey: `group:${groupKey}:${botId}`,
+    lifelineKey: `group:${groupKey}${speaker}:${botId}`,
     isGroup: true,
     roomId: groupKey,
   };
+}
+
+async function verifyChannelOwnerOnline(
+  ctx: Context,
+  session: Session,
+): Promise<boolean> {
+  session.verifiedOwner = false;
+  const platform = session.platform?.trim();
+  const accountId = session.selfId?.trim();
+  const userId = session.userId?.trim();
+  if (!platform || !accountId || !userId) return false;
+  try {
+    const federation = ctx.get("federation");
+    if (!federation) return false;
+    session.verifiedOwner =
+      (await federation.verifyChannelOwner(platform, accountId, userId)) === true;
+    return session.verifiedOwner === true;
+  } catch (err) {
+    session.verifiedOwner = false;
+    logger.warn(
+      `Channel owner verification failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+}
+
+async function requireVerifiedChannelOwner(
+  ctx: Context,
+  session: Session,
+): Promise<boolean> {
+  if (session.verifiedOwner !== true) return false;
+  return await verifyChannelOwnerOnline(ctx, session);
 }
 
 /**
@@ -199,15 +236,32 @@ export function apply(
   ctx: Context,
   config: MegrezAgentPluginConfig = {},
 ): void {
-  const groupPolicy = config.groupPolicy ?? "mention";
+  const guardConfig = config.inputGuard as unknown as Record<string, unknown> | undefined;
+  if (guardConfig && typeof guardConfig === "object") {
+    const retired = ["onReject", "rejectEmoji", "rejectReply"].filter(
+      (key) => guardConfig[key] !== undefined,
+    );
+    if (retired.length > 0) {
+      throw new Error(`Retired inputGuard field(s): ${retired.join(", ")}`);
+    }
+  }
+  const retiredConfig = config as unknown as Record<string, unknown>;
+  const retiredChannelKeys = [
+    "groupContextBuffer",
+    "groupContextMaxMessages",
+    "rateLimitWindowSec",
+    "rateLimitMax",
+    "emptyMentionTimeoutSec",
+  ].filter((key) => retiredConfig[key] !== undefined);
+  if (retiredChannelKeys.length > 0) {
+    throw new Error(`Retired agent field(s): ${retiredChannelKeys.join(", ")}`);
+  }
   const dmPolicy = config.dmPolicy ?? "all";
   const allowHostToolsInGroup = Boolean(config.allowHostToolsInGroup);
   const errorReplyFallback =
     config.errorReply?.trim() || "刚才信号有点波动，稍等再试一下吧。";
   ctx.root.megrezAgentPolicy = {
-    owners: config.owners,
     aliases: config.aliases ?? [],
-    groupPolicy,
     inputGuard: config.inputGuard,
   };
 
@@ -218,6 +272,7 @@ export function apply(
     cleanIdList(config.allowedChannels).length > 0
   ) {
     ctx.middleware(async (session, next) => {
+      session.verifiedOwner = false;
       if (isBlockedUser(config.blockedUsers, session.platform, session.userId)) {
         return;
       }
@@ -238,14 +293,15 @@ export function apply(
     }, true);
   }
 
+  ctx.middleware(async (session, next) => {
+    await verifyChannelOwnerOnline(ctx, session);
+    return next();
+  }, true);
+
   // Enforce owner-only 1:1 DM policy before commands & AI middleware (group chats remain open)
   if (dmPolicy === "owner-only") {
     ctx.middleware(async (session, next) => {
-      if (
-        session.isDirect &&
-        session.platform !== "cli" &&
-        !isExplicitOwner(config.owners, session.platform, session.userId)
-      ) {
+      if (session.isDirect && session.verifiedOwner !== true) {
         return;
       }
       return next();
@@ -254,21 +310,32 @@ export function apply(
 
   // ── 1. Declarative Koishi Slash Commands ──
 
-  const resolveCommandBot = (session: Session): MegrezBotConfig =>
-    resolveDefaultBot(ctx, session) ?? { id: "chief", name: "Chief" };
+  const resolveCommandBot = (session: Session): MegrezBotConfig => {
+    const route = resolveMessageRoute(ctx, session);
+    if (route.ambiguous) {
+      throw new Error("消息中的 Bot 目标不唯一，请明确指定。");
+    }
+    if (!route.bot) {
+      throw new Error(
+        session.megrezDefaultBot
+          ? `未找到指定的 Bot：${session.megrezDefaultBot}`
+          : "未找到当前渠道的 Bot。",
+      );
+    }
+    return route.bot;
+  };
 
   ctx
     .command("bot", "查看当前永久对话状态、模型与 Bot 团队")
     .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
       const { lifelineKey, isGroup } = resolveLifelineKey(
         session,
         bot.id,
-        config.owners,
       );
       const life = ctx.lifeline.getLifeline(lifelineKey);
       const pressure = await ctx.lifeline.getContextPressure(lifelineKey);
@@ -301,7 +368,7 @@ export function apply(
     .command("model [query:text]", "查看或切换当前 Bot 的全局模型")
     .action(async ({ session }, query) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
@@ -330,7 +397,7 @@ export function apply(
     .command("effort [level:text]", "查看或修改当前 Bot 的全局思考强度（reasoningEffort）")
     .action(async ({ session }, levelArg) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
@@ -352,45 +419,107 @@ export function apply(
     });
 
   ctx
-    .command("memory [scope:text]", "查看长期记忆（team / bot / room / all）")
+    .command("memory [scope:text]", "查看当前会话可见的长期记忆")
     .action(async ({ session }, scopeArg) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
-      if (!ctx.megrezMemory) return "Memory service is disabled.";
-      const bot = resolveCommandBot(session);
+      const mem = ctx.megrezMemory;
+      if (!mem) return "Memory service is disabled.";
+      const route = resolveMessageRoute(ctx, session);
+      if (route.ambiguous) return "消息中的 Bot 目标不唯一，请明确指定。";
+      const bot = route.bot;
+      if (!bot) {
+        return session.megrezDefaultBot
+          ? `未找到指定的 Bot：${session.megrezDefaultBot}`
+          : "未找到当前渠道的 Bot。";
+      }
       const { isGroup, roomId } = resolveLifelineKey(
         session,
         bot.id,
-        config.owners,
       );
       const arg = (scopeArg ?? "").trim().toLowerCase();
-      if (isGroup && (arg === "user" || arg === "all")) {
-        return "群聊中禁止查看个人用户记忆（user）。请使用 /memory、/memory team 或 /memory room。";
+      const rows: IndexedMemoryRow[] = [];
+      const seen = new Set<string>();
+      const addRows = (entries: IndexedMemoryRow[]) => {
+        for (const entry of entries) {
+          if (seen.has(entry.id)) continue;
+          seen.add(entry.id);
+          rows.push(entry);
+        }
+      };
+      const readBot = () => {
+        const snap = mem.inspectMemory({
+          botId: bot.id,
+          scopeFilter: "bot",
+          limit: 500,
+        });
+        addRows(
+          snap.entries.filter(
+            (e) => e.scope === "bot" && e.targetId === bot.id,
+          ),
+        );
+      };
+      const readRoom = () => {
+        const snap = mem.inspectMemory({
+          roomId,
+          scopeFilter: "channel",
+          limit: 500,
+        });
+        addRows(
+          snap.entries.filter(
+            (e) =>
+              e.scope === "channel" &&
+              canonicalizeRoomId(e.targetId ?? "") ===
+                canonicalizeRoomId(roomId ?? ""),
+          ),
+        );
+      };
+      const readGlobal = () => {
+        const snap = mem.inspectMemory({
+          scopeFilter: "global",
+          limit: 500,
+        });
+        addRows(snap.entries.filter((e) => e.scope === "global"));
+      };
+      let label: string;
+      if (isGroup) {
+        if (!roomId) return "无法确定当前群聊的记忆范围。";
+        if (!arg || arg === "all") {
+          readRoom();
+          readBot();
+          label = `channel:${roomId} + bot:${bot.id}`;
+        } else if (arg === "channel") {
+          readRoom();
+          label = `channel:${roomId}`;
+        } else if (arg === "bot") {
+          readBot();
+          label = `bot:${bot.id}`;
+        } else {
+          return `群聊中禁止查看该记忆范围（${arg}）；仅可读取当前群 channel 或当前 Bot bot 记忆。`;
+        }
+      } else if (!arg || arg === "bot") {
+        readBot();
+        label = `bot:${bot.id}`;
+      } else if (arg === "global") {
+        readGlobal();
+        label = "global";
+      } else if (arg === "all") {
+        readGlobal();
+        readBot();
+        label = `global + bot:${bot.id}`;
+      } else {
+        return `不支持的记忆范围：${arg}。私聊仅可读取当前 Bot bot 或 global。`;
       }
-      const includeAll = arg === "all";
-      const scopeFilter =
-        arg === "team" || arg === "user" || arg === "bot" || arg === "room"
-          ? arg
-          : undefined;
-      const snap = ctx.megrezMemory.inspectMemory({
-        botId: isGroup || includeAll || (scopeFilter && scopeFilter !== "bot") ? undefined : bot.id,
-        roomId: isGroup ? roomId : undefined,
-        scopeFilter,
-        includeAll,
-      });
-      const visible = isGroup
-        ? snap.entries.filter((e) => e.scope !== "user")
-        : snap.entries;
-      const label = scopeFilter ?? (includeAll ? "all scopes" : isGroup ? `room:${roomId}` : `bot:${bot.id}`);
+      const topics = new Set(rows.map((e) => e.topic || "core")).size;
       const lines = [
-        `Memory (${label}, active=${snap.stats.activeEntries}, topics=${snap.stats.topicEntries}, retired=${snap.stats.retiredEntries}, v=${snap.stats.versionSeq})`,
+        `Memory (${label}, active=${rows.length}, topics=${topics})`,
       ];
-      if (visible.length === 0) {
+      if (rows.length === 0) {
         lines.push("No long-term memories yet. Say \"记住：...\" to save a durable preference or fact.");
       } else {
-        for (const e of visible) {
+        for (const e of rows) {
           const scopeLabel = e.targetId ? `${e.scope}:${e.targetId}` : e.scope;
           const topicLabel = e.topic ? `#${e.topic}` : "core";
           const pin = e.pinned ? " [pin]" : "";
@@ -407,11 +536,11 @@ export function apply(
     .command("history [arg:text]", "完整加载当前对话上下文历史（支持 all / part <N> / <条数>）")
     .action(async ({ session }, arg) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
-      const { lifelineKey } = resolveLifelineKey(session, bot.id, config.owners);
+      const { lifelineKey } = resolveLifelineKey(session, bot.id);
       const raw = (arg ?? "").trim().toLowerCase();
       const all = raw === "all";
       const partMatch = /^part\s+(\d+)$/.exec(raw);
@@ -436,21 +565,22 @@ export function apply(
 
   const startPart = async (session: Session | undefined, withHandoff: boolean) => {
     if (!session) return;
-    if (!isOwner(config.owners, session.platform, session.userId)) {
+    if (!(await requireVerifiedChannelOwner(ctx, session))) {
       return "仅管理员可执行该命令。";
     }
     const bot = resolveCommandBot(session);
-    const { lifelineKey, isGroup, roomId } = resolveLifelineKey(session, bot.id, config.owners);
+    const { lifelineKey, isGroup, roomId } = resolveLifelineKey(session, bot.id);
     if (ctx.lifeline.isBusy(lifelineKey)) {
       return "Bot is currently busy. Wait for it to finish or send /stop first.";
     }
     const next = await ctx.lifeline.startNewPart(lifelineKey, {
       bot,
       withHandoff,
-      isOwner: true,
+      isOwner: session.verifiedOwner === true,
       reason: "manual",
       isGroup,
       roomId,
+      accountId: session.selfId,
     });
     if (withHandoff) return `Started Part ${next.partNumber} with handoff.`;
     return `Started clean Part ${next.partNumber}. Earlier history stays searchable via read_own_chat(), and long-term memories remain intact.`;
@@ -467,34 +597,34 @@ export function apply(
     .command("steer <text:text>", "向进行中的回合中途插话")
     .action(async ({ session }, text) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       if (!text?.trim()) return "Usage: /steer <message>";
       const bot = resolveCommandBot(session);
-      const { lifelineKey } = resolveLifelineKey(session, bot.id, config.owners);
+      const { lifelineKey } = resolveLifelineKey(session, bot.id);
       const res = await ctx.lifeline.steer(lifelineKey, text.trim(), {
         platform: session.platform,
         channelId: session.channelId ?? "",
         userId: session.userId,
+        accountId: session.selfId,
       });
-      return res.accepted
+      return res.accepted === true
         ? `Steered message into active turn${res.messageId ? ` (#${res.messageId.slice(0, 8)})` : ""}.`
-        : "No active turn right now — send your message directly.";
+        : steerFailureMessage(res.reason);
     });
 
   ctx
     .command("resume", "继续上次中断的回合")
     .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
       const { lifelineKey, isGroup, roomId } = resolveLifelineKey(
         session,
         bot.id,
-        config.owners,
       );
       if (!ctx.lifeline.canResume(lifelineKey)) {
         return "No interrupted turn available to resume.";
@@ -507,9 +637,10 @@ export function apply(
         roomId,
         platform: session.platform,
         channelId: session.channelId ?? "",
+        accountId: session.selfId,
         userId: session.userId,
         userName: session.username,
-        isOwner: true,
+        isOwner: session.verifiedOwner === true,
         allowHostToolsInGroup,
         extraPromptSection: ctx.team?.getExtraPromptForBot(bot.id),
         disabledTools: ctx.team?.getDisabledToolsForBot(bot.id),
@@ -523,11 +654,11 @@ export function apply(
     .alias("cancel")
     .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
-      const { lifelineKey } = resolveLifelineKey(session, bot.id, config.owners);
+      const { lifelineKey } = resolveLifelineKey(session, bot.id);
       const res = await ctx.lifeline.stopTurn(lifelineKey);
       return res.cancelled ? "Stopped active turn." : "Nothing is running.";
     });
@@ -536,11 +667,11 @@ export function apply(
     .command("compact [focus:text]", "手动原地压缩当前段上下文")
     .action(async ({ session }, focus) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
-      const { lifelineKey } = resolveLifelineKey(session, bot.id, config.owners);
+      const { lifelineKey } = resolveLifelineKey(session, bot.id);
       return await ctx.lifeline.compact(lifelineKey, focus);
     });
 
@@ -548,13 +679,13 @@ export function apply(
     .command("tools", "查看当前引擎的可用工具")
     .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const bot = resolveCommandBot(session);
-      const { isGroup } = resolveLifelineKey(session, bot.id, config.owners);
+      const { isGroup } = resolveLifelineKey(session, bot.id);
       const tools = await ctx.lifeline.engineForBot(bot).listTools(toolAccess({
-        bot, isGroup, isOwner: true, isMainBot: ctx.team?.isMainBot(bot.id),
+        bot, isGroup, isOwner: session.verifiedOwner === true, isMainBot: ctx.team?.isMainBot(bot.id),
         allowHostToolsInGroup: config.allowHostToolsInGroup,
         disabledTools: ctx.team?.getDisabledToolsForBot(bot.id),
       }));
@@ -568,7 +699,7 @@ export function apply(
     .command("mcp", "查看 MCP 服务状态")
     .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const engine = ctx.lifeline.engineForBot(resolveCommandBot(session));
@@ -585,9 +716,9 @@ export function apply(
 
   ctx
     .command("plugins", "查看已加载的 Koishi/Megrez 插件与服务")
-    .action(({ session }) => {
+    .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       const names: string[] = [];
@@ -601,9 +732,9 @@ export function apply(
 
   ctx
     .command("status", "查看零噪音系统健康面板")
-    .action(({ session }) => {
+    .action(async ({ session }) => {
       if (!session) return;
-      if (!isOwner(config.owners, session.platform, session.userId)) {
+      if (!(await requireVerifiedChannelOwner(ctx, session))) {
         return "仅管理员可执行该命令。";
       }
       return ctx.health
@@ -635,20 +766,64 @@ export function apply(
 
       const isDirect = session.isDirect;
       const ext = session as unknown as MegrezSessionExtensions;
-      if (ext.megrezSuppressTurn) return;
+      const signals = session.evaluateTurnSignals();
+      if (signals.rejected) {
+        logger.warn("Turn rejected by channel signal.");
+        return;
+      }
+      if (signals.suppressed) return;
+      if (!session.selfId?.trim()) {
+        logger.warn("Missing channel account identity; refusing turn.");
+        return;
+      }
+      if (session.verifiedOwner === true) {
+        await requireVerifiedChannelOwner(ctx, session);
+      }
 
       const route = resolveMessageRoute(ctx, session);
+      if (route.ambiguous) {
+        logger.warn("Ambiguous bot target; refusing to route.");
+        return;
+      }
+      const routedBot = route.bot;
+      if (!routedBot) {
+        if (session.megrezDefaultBot) {
+          try {
+            await session.send(`未找到指定的 Bot：${session.megrezDefaultBot}`);
+          } catch (err) {
+            logger.warn("Failed to report missing bot target:", err);
+          }
+        }
+        return;
+      }
+      const channelGroupPolicy = session.megrezGroupPolicy ?? "mention";
       if (
         !isDirect &&
-        groupPolicy === "mention" &&
+        channelGroupPolicy === "mention" &&
         !session.stripped?.appel &&
         !session.stripped?.atSelf &&
-        !ext.megrezBypassMention &&
+        !signals.wake?.bypassMention &&
         !route.quotedSelf &&
         !route.addressedByName
       ) return;
+      if (signals.wake && !session.runTurnPolicyGate()) return;
 
-      const bot = route.bot ?? { id: "chief", name: "Chief", role: "Assistant" };
+      const signalBotRef = signals.wake?.botId?.trim();
+      const signalBot = signalBotRef
+        ? ctx.team?.findBotByRef(signalBotRef)
+        : undefined;
+      if (signalBotRef && !signalBot) {
+        logger.warn(`Unknown wake bot target: ${signalBotRef}`);
+        return;
+      }
+      const bot =
+        (!route.matchedAlias && !session.megrezDefaultBot && signalBot
+          ? signalBot
+          : undefined) ?? routedBot;
+      if (signals.wake?.ambient) ext.megrezAmbient = signals.wake.ambient;
+      if (signals.wake?.recentGroupLines) {
+        ext.megrezRecentGroupLines = signals.wake.recentGroupLines;
+      }
       const { messageText } = route;
       const images = await extractSessionImages(ctx, session);
       if (!messageText && images.length === 0 && !session.quote?.content) return;
@@ -656,7 +831,6 @@ export function apply(
       const { lifelineKey, isGroup, roomId } = resolveLifelineKey(
         session,
         bot.id,
-        config.owners,
       );
       if (isGroup && roomId && ctx.team) {
         const channelId = session.guildId || session.channelId || roomId;
@@ -671,11 +845,7 @@ export function apply(
           });
         }
       }
-      const senderIsOwner = isExplicitOwner(
-        config.owners,
-        session.platform,
-        session.userId,
-      );
+      const senderIsOwner = session.verifiedOwner === true;
 
       // Optional channel adapter turn-trigger hook (e.g. SnowLuma QQ pre-ack emoji reaction)
       const channelAdapter = session.bot as unknown as MegrezChannelAdapter;
@@ -685,19 +855,7 @@ export function apply(
         );
       }
 
-      // Build clean input with optional channel ambient context, quote context, and trusted speaker header
-      const parts: string[] = [];
-      if (ext.megrezContextPrefix?.trim()) {
-        parts.push(ext.megrezContextPrefix.trim());
-      }
-      if (session.quote?.content || session.quote?.id) {
-        const qId = session.quote.id ? `#${session.quote.id} ` : "";
-        const qAuthor = session.quote.user?.name
-          ? `${session.quote.user.name}: `
-          : "";
-        const qBody = (session.quote.content || "(media)").slice(0, 1200);
-        parts.push(`[Replying to ${qId}${qAuthor}${qBody}]`);
-      }
+
       const prefix = formatSpeakerHeader({
         platform: session.platform,
         userId: session.userId,
@@ -706,12 +864,30 @@ export function apply(
         isGroup,
         isOwner: senderIsOwner,
       });
-      parts.push(`${prefix}${messageText || "(sent image)"}`);
-      const input = parts.join("\n");
+      const text = messageText || "(sent image)";
+      const quote = session.quote?.content || session.quote?.id ? {
+        id: session.quote.id, author: session.quote.user?.name, text: (session.quote.content || "(media)").slice(0, 1200),
+      } : undefined;
+      const actor = session.userId || randomUUID();
+      const source = session.messageId || randomUUID();
+      const request = {
+        speaker: prefix, source, text, quote, timestamp: session.timestamp,
+        ambient: relevantAmbient((ext.megrezAmbient ?? []).filter((line) => line.id !== quote?.id), actor, text),
+        channel: ext.megrezContextPrefix?.trim(),
+      };
+      const groups = ctx.megrezMemory?.index.groups;
+      const scope = channelScope(bot.id, roomId ?? "");
+      const question = isGroup && roomId && groups ? groups.begin(scope, actor, request, false) : undefined;
+      const packet = question && groups ? groups.context(question, bot.id) : undefined;
+      const input = isGroup ? groupInput(request, packet?.context ?? "") : [
+        request.channel,
+        quote ? "[Replying to " + (quote.id ? "#" + quote.id + " " : "") + (quote.author ? quote.author + ": " : "") + quote.text + "]" : undefined,
+        prefix + text,
+      ].filter(Boolean).join("\n");
 
       const sink = await createTurnSinkForSession(session);
       try {
-        const res = await ctx.lifeline.sendTurn({
+        const turnRequest = {
           lifelineKey,
           bot,
           isMainBot: ctx.team?.isMainBot(bot.id),
@@ -719,6 +895,7 @@ export function apply(
           roomId,
           platform: session.platform,
           channelId: session.channelId ?? session.guildId ?? session.userId ?? "unknown",
+          accountId: session.selfId,
           userId: session.userId,
           userName: session.username,
           isOwner: senderIsOwner,
@@ -729,8 +906,10 @@ export function apply(
           disabledTools: ctx.team?.getDisabledToolsForBot(bot.id),
           preTurnNotices: ctx.team?.consumePendingNotesForBot(bot.id),
           sink,
-        });
+        };
+        const res = await ctx.lifeline.sendTurn(turnRequest);
 
+        let replyId: string | undefined;
         if (res.error && !res.deliveredViaStream) {
           logger.error(`Agent turn error (${lifelineKey}): ${res.error}`);
           await session.send(
@@ -760,9 +939,10 @@ export function apply(
             }
           }
           if (!handledByPlugin) {
-            await session.send(res.text);
+            replyId = (await session.send(res.text))[0];
           }
         }
+        if (groups && packet && !res.error) groups.complete(scope, packet, bot.id, res.text ?? "", replyId);
 
         if (ext.megrezOnTurnComplete?.length) {
           for (const cb of ext.megrezOnTurnComplete) {

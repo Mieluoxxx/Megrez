@@ -2,12 +2,25 @@ import type { Context } from "cordis";
 
 import type { LifelineSessionHook } from "./session-hooks.js";
 
-/** Tools disabled in worker bots when delegationDepth >= 1 (strict single-hop delegation). */
 export const DELEGATION_DISPATCH_TOOLS = [
+  "delegate_work",
   "federation_send",
-  "delegate",
-  "create_work",
-  "assign_work",
+  "answer_work",
+  "hc_spawn",
+  "task_create",
+  "task_update",
+  "task_delete",
+  "task_comment",
+  "task_issue",
+  "task_dep",
+  "task_finish",
+  "schedule_create",
+  "schedule_update",
+  "schedule_delete",
+  "schedule_run",
+  "schedule_handoff",
+  "schedule_report",
+  "schedule_no_news",
 ] as const;
 
 /** Context-notice / history sources that represent visible bot-to-bot system reminders in UI. */
@@ -94,14 +107,99 @@ export function stripLeadingSilentContextBlocks(text: string): string {
   return rest.trim();
 }
 
-/** Mutating tools disabled during read-only Verifier turns. */
 export const VERIFIER_MUTATING_TOOLS = [
   "write",
   "edit",
   "bash",
+  "codemode",
   "hc_spawn",
-  ...DELEGATION_DISPATCH_TOOLS,
+  "hc_send",
+  "hc_kill",
+  "hc_rm",
+  "outbox_ack",
+  "schedule_create",
+  "schedule_update",
+  "schedule_delete",
+  "schedule_run",
+  "schedule_report",
+  "schedule_handoff",
+  "schedule_no_news",
+  "working_state_set",
+  "working_state_clear",
+  "remember",
+  "propose_memory",
+  "replace_memory",
+  "forget",
+  "review_proposals",
+  "create_bot",
+  "update_bot",
+  "stop_bot",
+  "delegate_work",
+  "federation_send",
+  "ask_back",
+  "answer_work",
+  "cancel_work",
+  "note_bot",
+  "task_create",
+  "task_update",
+  "task_delete",
+  "task_comment",
+  "task_issue",
+  "task_dep",
+  "task_finish",
+  "qq_group_content",
+  "qq_group_files",
+  "qq_group_album",
+  "qq_interact",
+  "qq_group_admin",
+  "qq_send_media",
+  "qq_raw_action",
+  "speak_voice",
 ] as const;
+
+const READONLY_TOOL_NAMES = new Set([
+  "read",
+  "find",
+  "grep",
+  "find_tools",
+  "read_own_chat",
+  "list_bots",
+  "federation_list_bots",
+  "hc_list",
+  "outbox_list",
+  "schedule_list",
+  "schedule_runs",
+  "working_state_list",
+  "recall",
+  "task_list",
+  "task_get",
+  "qq_history",
+  "qq_group_info",
+  "web_fetch",
+  "github_inspect",
+]);
+
+const KNOWN_MUTATING_TOOL_NAMES = new Set<string>([
+  ...DELEGATION_DISPATCH_TOOLS,
+  ...VERIFIER_MUTATING_TOOLS,
+]);
+
+export const TRUSTEE_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set<string>([
+  ...DELEGATION_DISPATCH_TOOLS,
+  ...VERIFIER_MUTATING_TOOLS,
+]);
+
+export function isReadOnlyTool(tool: {
+  name: string;
+  annotations?: { readOnlyHint?: boolean };
+}): boolean {
+  if (KNOWN_MUTATING_TOOL_NAMES.has(tool.name)) return false;
+  return tool.annotations?.readOnlyHint === true || READONLY_TOOL_NAMES.has(tool.name);
+}
+
+export function isDelegationDispatchTool(name: string): boolean {
+  return (DELEGATION_DISPATCH_TOOLS as readonly string[]).includes(name);
+}
 
 export interface StructuredDelegationInput {
   from: string;

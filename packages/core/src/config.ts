@@ -6,6 +6,8 @@ import path from "node:path";
 import type { BridgeToolsMode, ReasoningEffort } from "@mizar/sdk";
 import yaml from "js-yaml";
 
+import { VALID_REASONING_EFFORTS } from "./bot-config/values.js";
+
 export interface MegrezTelegramConfig {
   token?: string;
   apiRoot?: string;
@@ -24,7 +26,6 @@ export interface MegrezQqConfig {
   aliases?: string[];
   allowedGroups?: string[];
   allowedPrivateUsers?: string[];
-  owners?: string[];
   groupPolicy?: "mention" | "always";
   quoteReply?: boolean;
   ackEmoji?: string | false;
@@ -71,14 +72,9 @@ export interface MegrezSessionExtensions {
   megrezDefaultBot?: string;
   /** Optional channel-provided ambient context prepended before the user message */
   megrezContextPrefix?: string;
-  /** Set by a plugin (e.g. empty-mention waiter or semantic wakeup) to wake the Bot without explicit @mention */
-  megrezBypassMention?: boolean;
-  /** Set by a plugin (e.g. semantic wakeup rejecting a 3rd-person mention) to suppress AI reply while letting other Koishi plugins run */
-  megrezSuppressTurn?: boolean;
   /** Read-only snapshot of recent ambient group lines (for semantic wakeup classification) */
   megrezRecentGroupLines?: string[];
-  /** Callback exposed by channel enhancer to promote a non-explicit message into a full group turn (drains `<group_context>` + checks rate limit) */
-  megrezPromoteGroupTurn?: () => boolean;
+  megrezAmbient?: Array<{ id: string; sender: string; line: string }>;
   /** Optional outbound reply interceptors invoked before `session.send(res.text)`. Returning `{ handled: true }` suppresses the text bubble (e.g. converted to voice or deduplicated). */
   megrezBeforeSendReply?: Array<
     (info: {
@@ -95,9 +91,6 @@ export interface MegrezSessionExtensions {
   >;
 }
 
-export const DEFAULT_MEGREZ_IDENTITY =
-  "You are Megrez, a responsive, thoughtful AI companion and assistant. Respond in the same language as the user unless asked otherwise.";
-
 export type MegrezBotEngine = "mizar" | "agy";
 
 export interface MegrezBotConfig {
@@ -113,8 +106,6 @@ export interface MegrezBotConfig {
   profile?: BotCapabilityProfile;
   private?: boolean;
   aliases?: string[];
-  identity?: string;
-  personality?: string;
   provider?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
@@ -202,30 +193,16 @@ export interface MegrezInputGuardConfig {
 }
 
 export interface MegrezAgentPolicyConfig {
-  /** Group trigger policy: "mention" (default, requires @bot/alias/reply) or "always" */
-  groupPolicy?: "mention" | "always";
   /** Direct-message policy: "all" (default) or "owner-only" (only owners may 1:1 DM; group chats still open) */
   dmPolicy?: "owner-only" | "all";
   /** Allow host local tools (bash/read/write/edit/codemode/local file upload) inside group chats for role:owner (default false for indirect prompt-injection safety) */
   allowHostToolsInGroup?: boolean;
-  /** Buffer ambient (non-mentioned) group chat messages and inject recent context on mention (default true) */
-  groupContextBuffer?: boolean;
-  /** Max ambient group messages buffered per group (default 40) */
-  groupContextMaxMessages?: number;
-  /** Per-group rate limit window in seconds (default 60; 0 disables) */
-  rateLimitWindowSec?: number;
-  /** Max turns per group within rateLimitWindowSec (default 20; owners exempt) */
-  rateLimitMax?: number;
-  /** Timeout in seconds for bare empty `@bot` follow-up waiter (default 60; 0 disables) */
-  emptyMentionTimeoutSec?: number;
   /** Optional persona-consistent reply when an LLM/network error occurs in IM channels */
   errorReply?: string;
   /** Gemini Embedding 2 semantic input guard for non-owner group messages */
   inputGuard?: MegrezInputGuardConfig;
   /** Bot trigger aliases for group mention detection */
   aliases?: string[];
-  /** Optional owner user IDs (format: "userId" or "platform:userId") allowed to run admin slash commands */
-  owners?: string[];
   /** Blocked user IDs (format: "userId" or "platform:userId") silently ignored across all channels */
   blockedUsers?: string[];
   /** Optional channel/user allowlist (empty = allow all messages reaching the middleware) */
@@ -279,8 +256,6 @@ export interface MegrezConfig {
   provider?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
-  identity?: string;
-  personality?: string;
   sessionsDir?: string;
   lifelineDbFile?: string;
   memoryDir?: string;
@@ -293,7 +268,6 @@ export interface MegrezConfig {
   agent?: MegrezAgentPolicyConfig;
   /** Persistent Bot team roster */
   bots?: MegrezBotConfig[];
-  mainBotIds?: string[];
   defaultBotId?: string;
   rooms?: MegrezRoomConfig[];
   /** Built-in channel adapters */
@@ -306,8 +280,6 @@ export interface MegrezConfig {
    * "@megrez/plugin-github"). Prefix key with "~" to disable.
    */
   plugins?: Record<string, Record<string, unknown> | boolean | null>;
-  /** Legacy Megrez plugin directories (plugin.mjs + optional mcp.json + SKILL.md) */
-  pluginDirs?: string[];
 }
 
 export function expandHomePath(p: string): string {
@@ -322,6 +294,16 @@ export function resolveMegrezHome(): string {
   const envHome = process.env.MEGREZ_HOME?.trim();
   if (envHome) return path.resolve(expandHomePath(envHome));
   return path.join(os.homedir(), ".megrez");
+}
+
+export function resolveMegrezConfigDir(): string {
+  const envConfig = process.env.MEGREZ_CONFIG_HOME?.trim();
+  if (envConfig) return path.resolve(expandHomePath(envConfig));
+  return resolveMegrezHome();
+}
+
+export function resolveMegrezConfigFile(): string {
+  return path.join(resolveMegrezConfigDir(), "megrez.yml");
 }
 
 export function resolveDefaultWorkspace(): string {
@@ -368,13 +350,22 @@ export function resolveSessionsDirOption(raw?: string): string | "none" {
  */
 export function interpolateEnv<T>(value: T): T {
   if (typeof value === "string") {
+    const readEnv = (name: string): string => {
+      const envValue = process.env[name];
+      if (envValue === undefined || envValue === "") {
+        throw new Error(
+          `Missing environment variable "${name}" explicitly referenced by configuration.`,
+        );
+      }
+      return envValue;
+    };
     const exactMatch = value.match(/^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$/);
     if (exactMatch) {
-      return (process.env[exactMatch[1]!] ?? "") as unknown as T;
+      return readEnv(exactMatch[1]!) as unknown as T;
     }
     return value.replace(
       /\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g,
-      (_m, name: string) => process.env[name] ?? "",
+      (_m, name: string) => readEnv(name),
     ) as unknown as T;
   }
   if (Array.isArray(value)) {
@@ -394,11 +385,21 @@ async function readConfigFile(filePath: string): Promise<MegrezConfig | null> {
   if (!existsSync(filePath)) return null;
   const raw = await readFile(filePath, "utf8");
   try {
-    const parsed =
-      filePath.endsWith(".yml") || filePath.endsWith(".yaml")
-        ? yaml.load(raw)
-        : JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
+    const hasContent = raw
+      .split("\n")
+      .map((line) => line.trim())
+      .some((line) => line.replace(/#.*$/, "").trim().length > 0);
+    if (!hasContent) return {};
+    const parsed = yaml.load(raw);
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      (Object.getPrototypeOf(parsed) !== Object.prototype &&
+        Object.getPrototypeOf(parsed) !== null)
+    ) {
+      throw new Error("top-level YAML value must be a mapping");
+    }
     return interpolateEnv(parsed as MegrezConfig);
   } catch (err) {
     throw new Error(
@@ -407,94 +408,117 @@ async function readConfigFile(filePath: string): Promise<MegrezConfig | null> {
   }
 }
 
-function mergeConfig(base: MegrezConfig, overlay: MegrezConfig): MegrezConfig {
-  const mergedPluginDirs = Array.from(
-    new Set([...(base.pluginDirs ?? []), ...(overlay.pluginDirs ?? [])]),
-  );
+const KNOWN_CONFIG_KEYS = new Set([
+  "workspace",
+  "toolsMode",
+  "codemodeOnly",
+  "steward",
+  "memory",
+  "herdr",
+  "provider",
+  "model",
+  "reasoningEffort",
+  "sessionsDir",
+  "lifelineDbFile",
+  "memoryDir",
+  "coordinationFile",
+  "segmentNotesDir",
+  "isolated",
+  "proxy",
+  "agent",
+  "bots",
+  "defaultBotId",
+  "rooms",
+  "channels",
+  "plugins",
+]);
 
-  const telegram =
-    base.channels?.telegram || overlay.channels?.telegram
-      ? { ...base.channels?.telegram, ...overlay.channels?.telegram }
-      : undefined;
+function validateModelFields(
+  source: string,
+  scope: string,
+  provider?: unknown,
+  model?: unknown,
+) {
+  if (typeof provider !== "string" || typeof model !== "string") return;
+  const p = provider.trim();
+  const m = model.trim();
+  if (p && m && m.startsWith(`${p}/`)) {
+    throw new Error(
+      `Invalid model "${m}" at ${source} (${scope}): provider prefix "${p}/" must not be included in the model id.`,
+    );
+  }
+}
 
-  const qq =
-    base.channels?.qq || overlay.channels?.qq
-      ? { ...base.channels?.qq, ...overlay.channels?.qq }
-      : undefined;
+function validateReasoningEffort(source: string, scope: string, value: unknown) {
+  if (value === undefined) return;
+  if (
+    typeof value !== "string" ||
+    !(VALID_REASONING_EFFORTS as readonly string[]).includes(value)
+  ) {
+    throw new Error(
+      `Invalid reasoningEffort ${JSON.stringify(value)} at ${source} (${scope}). Valid levels: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+    );
+  }
+}
 
-  const channels =
-    telegram || qq
-      ? {
-          ...(telegram ? { telegram } : {}),
-          ...(qq ? { qq } : {}),
-        }
-      : undefined;
-
-  const mergedBots = (() => {
-    const map = new Map<string, MegrezBotConfig>();
-    for (const bot of base.bots ?? []) map.set(bot.id, bot);
-    for (const bot of overlay.bots ?? []) {
-      map.set(bot.id, { ...map.get(bot.id), ...bot });
+export function assertNoRetiredConfig(config: MegrezConfig, source: string): void {
+  const raw = config as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(raw, "mainBotIds")) {
+    throw new Error(
+      `Retired configuration field "mainBotIds" in ${source}; Bot main roles come from the team directory.`,
+    );
+  }
+  const rawAgent = raw.agent;
+  if (rawAgent && typeof rawAgent === "object") {
+    const agent = rawAgent as Record<string, unknown>;
+    if (agent.owners !== undefined) {
+      throw new Error(
+        `Local agent.owners in ${source} is retired; bind owners in Control Plane with POST /v1/cp/owner-binding and verify them with POST /v1/owner/verify.`,
+      );
     }
-    return map.size > 0 ? Array.from(map.values()) : undefined;
-  })();
-
-  const mergedRooms = (() => {
-    const map = new Map<string, MegrezRoomConfig>();
-    for (const room of base.rooms ?? []) map.set(room.id, room);
-    for (const room of overlay.rooms ?? []) {
-      map.set(room.id, { ...map.get(room.id), ...room });
+    const retiredAgentKeys = [
+      "groupPolicy",
+      "groupContextBuffer",
+      "groupContextMaxMessages",
+      "rateLimitWindowSec",
+      "rateLimitMax",
+      "emptyMentionTimeoutSec",
+    ].filter((key) => agent[key] !== undefined);
+    if (retiredAgentKeys.length > 0) {
+      throw new Error(
+        `Retired agent configuration field(s) ${retiredAgentKeys.join(", ")} in ${source}; configure groupPolicy on each channel plugin instance and configure channel buffering/rate limits through channel capabilities.`,
+      );
     }
-    return map.size > 0 ? Array.from(map.values()) : undefined;
-  })();
+  }
+  const rawChannels = raw.channels;
+  if (rawChannels && typeof rawChannels === "object") {
+    for (const [name, value] of Object.entries(
+      rawChannels as Record<string, unknown>,
+    )) {
+      if (!value || typeof value !== "object") continue;
+      if (Object.prototype.hasOwnProperty.call(value, "owners")) {
+        throw new Error(
+          `Local channels.${name}.owners in ${source} is retired; bind owners in Control Plane with POST /v1/cp/owner-binding and verify them with POST /v1/owner/verify.`,
+        );
+      }
+    }
+  }
+}
 
-  const mergedPlugins =
-    base.plugins || overlay.plugins
-      ? { ...(base.plugins ?? {}), ...(overlay.plugins ?? {}) }
-      : undefined;
-
-  const mergedInputGuard =
-    base.agent?.inputGuard || overlay.agent?.inputGuard
-      ? { ...(base.agent?.inputGuard ?? {}), ...(overlay.agent?.inputGuard ?? {}) }
-      : undefined;
-
-  const mergedAgent =
-    base.agent || overlay.agent
-      ? {
-          ...(base.agent ?? {}),
-          ...(overlay.agent ?? {}),
-          ...(mergedInputGuard ? { inputGuard: mergedInputGuard } : {}),
-        }
-      : undefined;
-
-  const mergedSteward =
-    base.steward || overlay.steward
-      ? { ...(base.steward ?? {}), ...(overlay.steward ?? {}) }
-      : undefined;
-
-  const mergedMemory =
-    base.memory || overlay.memory
-      ? { ...(base.memory ?? {}), ...(overlay.memory ?? {}) }
-      : undefined;
-
-  const mergedHerdr =
-    base.herdr || overlay.herdr
-      ? { ...(base.herdr ?? {}), ...(overlay.herdr ?? {}) }
-      : undefined;
-
-  return {
-    ...base,
-    ...overlay,
-    ...(mergedPluginDirs.length > 0 ? { pluginDirs: mergedPluginDirs } : {}),
-    ...(mergedBots ? { bots: mergedBots } : {}),
-    ...(mergedRooms ? { rooms: mergedRooms } : {}),
-    ...(mergedPlugins ? { plugins: mergedPlugins } : {}),
-    ...(mergedAgent ? { agent: mergedAgent } : {}),
-    ...(mergedSteward ? { steward: mergedSteward } : {}),
-    ...(mergedMemory ? { memory: mergedMemory } : {}),
-    ...(mergedHerdr ? { herdr: mergedHerdr } : {}),
-    ...(channels ? { channels } : {}),
-  };
+function validateMegrezConfig(config: MegrezConfig, source: string): void {
+  assertNoRetiredConfig(config, source);
+  for (const key of Object.keys(config as Record<string, unknown>)) {
+    if (!KNOWN_CONFIG_KEYS.has(key)) {
+      throw new Error(`Unknown configuration field "${key}" in ${source}.`);
+    }
+  }
+  validateModelFields(source, "config", config.provider, config.model);
+  validateReasoningEffort(source, "config", config.reasoningEffort);
+  for (const bot of config.bots ?? []) {
+    const scope = `bots.${bot.id ?? "<unknown>"}`;
+    validateModelFields(source, scope, bot.provider, bot.model);
+    validateReasoningEffort(source, scope, bot.reasoningEffort);
+  }
 }
 
 export async function loadMegrezConfig(explicitWorkspace?: string): Promise<{
@@ -502,49 +526,39 @@ export async function loadMegrezConfig(explicitWorkspace?: string): Promise<{
   workspace: string;
   loadedFiles: string[];
   configDir: string;
+  runtimeDir: string;
 }> {
-  const homeDir = resolveMegrezHome();
+  const runtimeDir = resolveMegrezHome();
+  const configDir = resolveMegrezConfigDir();
+  const configFile = path.join(configDir, "megrez.yml");
   const loadedFiles: string[] = [];
-  let config: MegrezConfig = {};
-  let configDir = homeDir;
-
-  // Priority in global home: config.json (legacy) overlaid by megrez.yaml / megrez.yml
-  const globalCandidates = [
-    path.join(homeDir, "config.json"),
-    path.join(homeDir, "megrez.yaml"),
-    path.join(homeDir, "megrez.yml"),
-  ];
-  for (const file of globalCandidates) {
-    const parsed = await readConfigFile(file);
-    if (parsed) {
-      config = mergeConfig(config, parsed);
-      loadedFiles.push(file);
-      configDir = path.dirname(file);
-    }
+  const parsed = await readConfigFile(configFile);
+  if (parsed) {
+    validateMegrezConfig(parsed, configFile);
+    loadedFiles.push(configFile);
   }
-
+  const config: MegrezConfig = parsed ?? {};
   const envWorkspace = process.env.MEGREZ_WORKSPACE?.trim();
   const rawWorkspace = explicitWorkspace ?? envWorkspace ?? config.workspace;
   const workspace = rawWorkspace
     ? path.resolve(expandHomePath(rawWorkspace))
     : resolveDefaultWorkspace();
-
-  const wsCandidates = [
-    path.join(workspace, ".megrez", "config.json"),
-    path.join(workspace, ".megrez", "megrez.yaml"),
-    path.join(workspace, ".megrez", "megrez.yml"),
-  ];
-  for (const file of wsCandidates) {
-    if (globalCandidates.some((g) => path.resolve(g) === path.resolve(file))) {
-      continue;
-    }
-    const parsed = await readConfigFile(file);
-    if (parsed) {
-      config = mergeConfig(config, parsed);
-      loadedFiles.push(file);
-      configDir = path.dirname(file);
+  if (!parsed) {
+    const legacyCandidates = Array.from(new Set([
+      ...[configDir, runtimeDir].flatMap((dir) => [
+        path.join(dir, "config.json"),
+        path.join(dir, "megrez.yaml"),
+      ]),
+      path.join(workspace, ".megrez", "config.json"),
+      path.join(workspace, ".megrez", "megrez.yaml"),
+      path.join(workspace, ".megrez", "megrez.yml"),
+    ]));
+    const legacyFound = legacyCandidates.filter((file) => existsSync(file));
+    if (legacyFound.length > 0) {
+      throw new Error(
+        `Legacy Megrez configuration found (${legacyFound.join(", ")}). Only a single megrez.yml at "${configFile}" is supported.`,
+      );
     }
   }
-
-  return { config, workspace, loadedFiles, configDir };
+  return { config, workspace, loadedFiles, configDir, runtimeDir };
 }

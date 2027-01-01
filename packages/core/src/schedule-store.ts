@@ -4,10 +4,11 @@ import { DatabaseSync } from "node:sqlite";
 
 export type ScheduleKind = "cron" | "interval" | "once";
 export type ScheduleDeliveryMode = "herdr" | "im" | "silent";
-export type ScheduleSessionMode = "lifeline" | "isolated";
+export type ScheduleSessionMode = "isolated";
 export type ScheduleMisfirePolicy = "fire_once" | "skip";
 export type ScheduleRunTriggerKind = "schedule" | "manual" | "retry";
 export type ScheduleRunStatus = "running" | "ok" | "skipped" | "error";
+export type ScheduleDeliveryStatus = "sent" | "failed" | "unknown";
 
 export interface ScheduleRecord {
   id: string;
@@ -22,10 +23,13 @@ export interface ScheduleRecord {
   once: boolean;
   mode: "agent" | "text";
   bot: string | null;
+  botUuid: string | null;
   sessionMode: ScheduleSessionMode;
   delivery: ScheduleDeliveryMode;
   platform: string | null;
   channelId: string | null;
+  accountId: string | null;
+  threadId: string | null;
   isGroup: boolean;
   prompt: string;
   misfirePolicy: ScheduleMisfirePolicy;
@@ -57,6 +61,8 @@ export interface ScheduleRunRecord {
   reportTitle: string | null;
   outputPreview: string | null;
   output: string | null;
+  deliveryStatus: ScheduleDeliveryStatus | null;
+  deliveryError: string | null;
 }
 
 export const INTERRUPTED_RUN_ERROR =
@@ -110,10 +116,13 @@ export class ScheduleStore {
         once INTEGER NOT NULL DEFAULT 0,
         mode TEXT NOT NULL DEFAULT 'agent',
         bot TEXT,
-        session_mode TEXT NOT NULL DEFAULT 'lifeline',
+        bot_uuid TEXT,
+        session_mode TEXT NOT NULL DEFAULT 'isolated',
         delivery TEXT NOT NULL DEFAULT 'herdr',
         platform TEXT,
         channel_id TEXT,
+        account_id TEXT,
+        thread_id TEXT,
         is_group INTEGER NOT NULL DEFAULT 0,
         prompt TEXT NOT NULL,
         misfire_policy TEXT NOT NULL DEFAULT 'fire_once',
@@ -144,7 +153,9 @@ export class ScheduleStore {
         error TEXT,
         report_title TEXT,
         output_preview TEXT,
-        output TEXT
+        output TEXT,
+        delivery_status TEXT,
+        delivery_error TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_schedule_runs_job_started
@@ -153,11 +164,29 @@ export class ScheduleStore {
         ON schedule_runs(job_id, slot_key, status);
     `);
 
+    const jobCols = this.db
+      .prepare("PRAGMA table_info(schedules)")
+      .all() as Array<{ name?: string }>;
+    if (!jobCols.some((c) => c.name === "bot_uuid")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN bot_uuid TEXT;");
+    }
+    if (!jobCols.some((c) => c.name === "account_id")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN account_id TEXT;");
+    }
+    if (!jobCols.some((c) => c.name === "thread_id")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN thread_id TEXT;");
+    }
     const runCols = this.db
       .prepare("PRAGMA table_info(schedule_runs)")
       .all() as Array<{ name?: string }>;
     if (!runCols.some((c) => c.name === "output")) {
       this.db.exec("ALTER TABLE schedule_runs ADD COLUMN output TEXT;");
+    }
+    if (!runCols.some((c) => c.name === "delivery_status")) {
+      this.db.exec("ALTER TABLE schedule_runs ADD COLUMN delivery_status TEXT;");
+    }
+    if (!runCols.some((c) => c.name === "delivery_error")) {
+      this.db.exec("ALTER TABLE schedule_runs ADD COLUMN delivery_error TEXT;");
     }
   }
 
@@ -209,8 +238,7 @@ export class ScheduleStore {
     const deliveryRaw = String(row.delivery || "herdr");
     const delivery: ScheduleDeliveryMode =
       deliveryRaw === "im" || deliveryRaw === "silent" ? deliveryRaw : "herdr";
-    const sessionMode: ScheduleSessionMode =
-      row.session_mode === "isolated" ? "isolated" : "lifeline";
+    const sessionMode: ScheduleSessionMode = "isolated";
     const misfirePolicy: ScheduleMisfirePolicy =
       row.misfire_policy === "skip" ? "skip" : "fire_once";
     return {
@@ -226,10 +254,13 @@ export class ScheduleStore {
       once: Number(row.once ?? 0) !== 0 || kind === "once",
       mode: row.mode === "text" ? "text" : "agent",
       bot: toOptString(row.bot),
+      botUuid: toOptString(row.bot_uuid),
       sessionMode,
       delivery,
       platform: toOptString(row.platform),
       channelId: toOptString(row.channel_id),
+      accountId: toOptString(row.account_id),
+      threadId: toOptString(row.thread_id),
       isGroup: Number(row.is_group ?? 0) !== 0,
       prompt: String(row.prompt || ""),
       misfirePolicy,
@@ -273,6 +304,11 @@ export class ScheduleStore {
       reportTitle: toOptString(row.report_title),
       outputPreview: toOptString(row.output_preview),
       output: toOptString(row.output),
+      deliveryStatus: (() => {
+        const raw = toOptString(row.delivery_status);
+        return raw === "sent" || raw === "failed" || raw === "unknown" ? raw : null;
+      })(),
+      deliveryError: toOptString(row.delivery_error),
     };
   }
 
@@ -300,18 +336,18 @@ export class ScheduleStore {
       .prepare(
         `INSERT INTO schedules (
           id, title, source, kind, cron, interval_sec, run_at, timezone,
-          enabled, once, mode, bot, session_mode, delivery, platform, channel_id,
-          is_group, prompt, misfire_policy, timeout_sec, max_retries,
+          enabled, once, mode, bot, bot_uuid, session_mode, delivery, platform, channel_id,
+          account_id, thread_id, is_group, prompt, misfire_policy, timeout_sec, max_retries,
           next_run_at, defer_reason, consecutive_failures, completed_at,
           last_run_at, last_status, last_error, last_output,
           handoff_notes, handoff_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?
+          ?, ?, ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
@@ -325,10 +361,13 @@ export class ScheduleStore {
           once = excluded.once,
           mode = excluded.mode,
           bot = excluded.bot,
+          bot_uuid = excluded.bot_uuid,
           session_mode = excluded.session_mode,
           delivery = excluded.delivery,
           platform = excluded.platform,
           channel_id = excluded.channel_id,
+          account_id = excluded.account_id,
+          thread_id = excluded.thread_id,
           is_group = excluded.is_group,
           prompt = excluded.prompt,
           misfire_policy = excluded.misfire_policy,
@@ -359,10 +398,13 @@ export class ScheduleStore {
         job.once ? 1 : 0,
         job.mode,
         job.bot,
+        job.botUuid,
         job.sessionMode,
         job.delivery,
         job.platform,
         job.channelId,
+        job.accountId,
+        job.threadId,
         job.isGroup ? 1 : 0,
         job.prompt,
         job.misfirePolicy,
@@ -425,6 +467,8 @@ export class ScheduleStore {
       reportTitle?: string | null;
       outputPreview?: string | null;
       output?: string | null;
+      deliveryStatus?: ScheduleDeliveryStatus | null;
+      deliveryError?: string | null;
     },
   ): ScheduleRunRecord | null {
     const finishedAt = patch.finishedAt ?? Date.now();
@@ -437,7 +481,8 @@ export class ScheduleStore {
     this.db
       .prepare(
         `UPDATE schedule_runs
-         SET status = ?, finished_at = ?, error = ?, report_title = ?, output_preview = ?, output = ?
+         SET status = ?, finished_at = ?, error = ?, report_title = ?, output_preview = ?, output = ?,
+             delivery_status = ?, delivery_error = ?
          WHERE id = ?`,
       )
       .run(
@@ -447,6 +492,8 @@ export class ScheduleStore {
         patch.reportTitle ? patch.reportTitle.slice(0, 200) : null,
         preview,
         fullOutput,
+        patch.deliveryStatus ?? null,
+        patch.deliveryError ? patch.deliveryError.slice(0, 1_000) : null,
         runId,
       );
     return this.getRun(runId);

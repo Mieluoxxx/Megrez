@@ -1,7 +1,6 @@
 import type { Context } from "cordis";
 import type { MegrezBotConfig } from "../config.js";
-import type { ModelSelection } from "./values.js";
-import { normalizeProviderModel } from "../team.js";
+import { canonicalModelSelection, type ModelSelection } from "./values.js";
 
 export function hostEngineStatus(ctx: Context) {
   const bot = ctx.team.getDefaultBot();
@@ -54,32 +53,30 @@ export async function modelDefaults(ctx: Context, bot: MegrezBotConfig) {
   const provider = bot.provider ?? ctx.mizar.defaultProvider;
   const model = bot.model ?? ctx.mizar.defaultModel;
   const info = !ctx.mizar.isRunning || (provider && model) ? null : await ctx.mizar.client.info().catch(() => null);
-  return normalizeProviderModel(provider ?? info?.activeProvider, model ?? info?.activeModel);
+  return canonicalModelSelection({ provider: provider ?? info?.activeProvider ?? undefined, model: model ?? info?.activeModel ?? undefined });
 }
 
 export function pickModel(
   catalog: Awaited<ReturnType<typeof listBotModels>>,
   query: string,
 ): ModelSelection {
-  const lower = query.toLowerCase();
-  const numeric = /^\d+$/.test(query);
-  const match = numeric
-    ? catalog[Number(query) - 1]
-    : catalog.find((m) =>
-        `${m.provider}/${m.model}`.toLowerCase() === lower ||
-        `${m.provider}:${m.model}`.toLowerCase() === lower,
-      ) ??
-      catalog.find((m) => m.model.toLowerCase() === lower) ??
-      catalog.find((m) =>
-        `${m.provider}/${m.model}`.toLowerCase().includes(lower) || m.name?.toLowerCase().includes(lower),
-      );
+  const lower = query.trim().toLowerCase();
+  const match =
+    catalog.find((m) =>
+      `${m.provider}/${m.model}`.toLowerCase() === lower ||
+      `${m.provider}:${m.model}`.toLowerCase() === lower,
+    ) ??
+    catalog.find((m) => m.model.toLowerCase() === lower) ??
+    catalog.find((m) =>
+      `${m.provider}/${m.model}`.toLowerCase().includes(lower) || m.name?.toLowerCase().includes(lower),
+    );
   if (match) return { provider: match.provider, model: match.model };
   const split = query.search(/[:/]/);
   if (split > 0) {
     const provider = query.slice(0, split).trim();
     const model = query.slice(split + 1).trim();
     if (provider && model && (query[split] === ":" || catalog.some((m) => m.provider === provider))) {
-      return { provider, model };
+      return canonicalModelSelection({ provider, model });
     }
   }
   throw new Error(`Model "${query}" not found. Run /model to list available models.`);

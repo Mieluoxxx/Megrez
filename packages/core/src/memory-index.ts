@@ -2,9 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { GroupMemory } from "./group-memory/store.js";
 
 import {
-  canonicalizeRoomId,
+  assertMemoryScope,
+  memorySessionKey,
+  resolveMemorySubjectKey,
+  resolveVisibleMemoryTargets,
   type MemoryEntry,
   type MemoryScope,
   type MemoryStore,
@@ -165,6 +169,7 @@ function scoreBm25(
  */
 export class MemoryIndexStore {
   private readonly db: DatabaseSync;
+  readonly groups: GroupMemory;
   readonly dbPath: string;
   private cachedVersionSeqVal: number | null = null;
   private cachedTopicCount: number | null = null;
@@ -182,6 +187,7 @@ export class MemoryIndexStore {
     this.db.exec("PRAGMA temp_store = MEMORY;");
     this.db.exec("PRAGMA cache_size = -16000;");
     this.initSchema();
+    this.groups = new GroupMemory(this.db);
   }
 
   private initSchema(): void {
@@ -351,11 +357,7 @@ export class MemoryIndexStore {
       const existingById = new Map(existingRows.map((r) => [r.id, r]));
 
       for (const item of kb.entries) {
-        const rawTargetId = item.targetId ?? "";
-        const targetId =
-          item.scope === "room" && rawTargetId
-            ? canonicalizeRoomId(rawTargetId)
-            : rawTargetId;
+        const targetId = item.targetId ?? "";
         const topic = item.topic ?? "";
         const tags = (item.meta.tags ?? "").trim();
         const id =
@@ -481,12 +483,13 @@ export class MemoryIndexStore {
     entry: MemoryEntry;
     actor: string;
   }): IndexedMemoryRow {
+    const scope = assertMemoryScope(opts.scope);
     const targetId = opts.targetId ?? "";
     const topic = opts.topic ?? "";
     const tags = (opts.entry.meta.tags ?? "").trim();
     const id =
       opts.entry.meta.id?.trim() ||
-      entryHashId(opts.scope, targetId, topic, opts.entry.text);
+      entryHashId(scope, targetId, topic, opts.entry.text);
     const pinned =
       opts.entry.meta.pinned === "true" ||
       opts.entry.meta.pinned === "user" ||
@@ -518,7 +521,7 @@ export class MemoryIndexStore {
         )
         .run(
           id,
-          opts.scope,
+          scope,
           targetId,
           topic,
           opts.entry.text,
@@ -540,12 +543,12 @@ export class MemoryIndexStore {
           `INSERT INTO memory_deltas(version_seq, entry_id, action, scope, target_id, topic, text, created_at)
            VALUES (?, ?, 'upsert', ?, ?, ?, ?, ?)`,
         )
-        .run(ver, id, opts.scope, targetId, topic, opts.entry.text, now);
+        .run(ver, id, scope, targetId, topic, opts.entry.text, now);
       this.db.exec("COMMIT");
 
       return {
         id,
-        scope: opts.scope,
+        scope,
         targetId,
         topic,
         text: opts.entry.text,
@@ -568,10 +571,12 @@ export class MemoryIndexStore {
 
   // ── Layer B: Per-Session Incremental Delta Cursor ──
 
-  markSessionCursor(sessionId: string, versionSeq?: number): void {
+  markSessionCursor(sessionId: string, versionSeq?: number, subjectKey?: string): void {
+    if (!subjectKey) throw new Error("Missing memory visibility subject key");
+    const storageKey = memorySessionKey(sessionId, subjectKey);
     const seq = versionSeq ?? this.currentVersionSeq();
-    const prev = this.sessionCursorCache.get(sessionId) ?? 0;
-    if (seq <= prev && this.sessionCursorCache.has(sessionId)) return;
+    const prev = this.sessionCursorCache.get(storageKey) ?? 0;
+    if (seq < prev) return;
     this.db
       .prepare(
         `INSERT INTO memory_session_cursors(session_id, last_version_seq, updated_at)
@@ -580,18 +585,20 @@ export class MemoryIndexStore {
            last_version_seq = MAX(memory_session_cursors.last_version_seq, excluded.last_version_seq),
            updated_at = excluded.updated_at`,
       )
-      .run(sessionId, seq, Date.now());
-    this.sessionCursorCache.set(sessionId, Math.max(prev, seq));
+      .run(storageKey, seq, Date.now());
+    this.sessionCursorCache.set(storageKey, Math.max(prev, seq));
   }
 
   clearSessionTracking(sessionId: string): void {
-    this.sessionCursorCache.delete(sessionId);
-    this.db
-      .prepare("DELETE FROM memory_session_cursors WHERE session_id = ?")
-      .run(sessionId);
-    this.db
-      .prepare("DELETE FROM memory_session_recalled WHERE session_id = ?")
-      .run(sessionId);
+    const prefix = `${sessionId.length}:${sessionId}|`;
+    for (const key of Array.from(this.sessionCursorCache.keys())) {
+      if (key === sessionId || key.startsWith(prefix)) this.sessionCursorCache.delete(key);
+    }
+    for (const table of ["memory_session_cursors", "memory_session_recalled"]) {
+      this.db
+        .prepare(`DELETE FROM ${table} WHERE session_id = ? OR instr(session_id, ?) = 1`)
+        .run(sessionId, prefix);
+    }
   }
 
   /**
@@ -607,26 +614,47 @@ export class MemoryIndexStore {
     isGroup: boolean;
     limit?: number;
   }): MemoryDeltaChange[] {
+    const visibility = {
+      botId: opts.botId,
+      userId: opts.userId,
+      roomId: opts.roomId,
+      isGroup: opts.isGroup,
+    };
+    const targets = resolveVisibleMemoryTargets(visibility);
+    if (targets.length === 0) return [];
+    const subjectKey = resolveMemorySubjectKey(visibility);
+    const storageKey = memorySessionKey(opts.sessionId, subjectKey);
     const latest = this.currentVersionSeq();
-    let since = this.sessionCursorCache.get(opts.sessionId);
+    let since = this.sessionCursorCache.get(storageKey);
     if (since === undefined) {
       const curRow = this.db
         .prepare("SELECT last_version_seq FROM memory_session_cursors WHERE session_id = ?")
-        .get(opts.sessionId) as { last_version_seq?: number } | undefined;
+        .get(storageKey) as { last_version_seq?: number } | undefined;
       since = curRow?.last_version_seq ?? 0;
-      this.sessionCursorCache.set(opts.sessionId, since);
+      this.sessionCursorCache.set(storageKey, since);
     }
     if (latest <= since) return [];
-
+    const targetClauses: string[] = [];
+    const targetParams: string[] = [];
+    for (const target of targets) {
+      if (target.scope === "global") {
+        targetClauses.push("(scope = 'global')");
+      } else if (target.targetId) {
+        targetClauses.push("(scope = ? AND target_id = ?)");
+        targetParams.push(target.scope, target.targetId);
+      }
+    }
+    if (targetClauses.length === 0) return [];
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 500);
     const rows = this.db
       .prepare(
         `SELECT version_seq, entry_id, action, scope, target_id, topic, text
          FROM memory_deltas
-         WHERE version_seq > ? AND topic = ''
+         WHERE version_seq > ? AND topic = '' AND (` + targetClauses.join(" OR ") + `)
          ORDER BY version_seq ASC
          LIMIT ?`,
       )
-      .all(since, opts.limit ?? 20) as Array<{
+      .all(since, ...targetParams, limit) as Array<{
       version_seq: number;
       entry_id: string;
       action: "upsert" | "retire";
@@ -635,30 +663,18 @@ export class MemoryIndexStore {
       topic: string;
       text: string;
     }>;
-
-    this.markSessionCursor(opts.sessionId, latest);
-
-    return rows
-      .filter((r) => {
-        if (!opts.isGroup && r.scope === "team") return true;
-        if (r.scope === "bot" && r.target_id === opts.botId) return true;
-        if (!opts.isGroup && opts.userId && r.scope === "user" && r.target_id === opts.userId) {
-          return true;
-        }
-        if (opts.isGroup && r.scope === "room" && canonicalizeRoomId(r.target_id) === canonicalizeRoomId(opts.roomId ?? "")) {
-          return true;
-        }
-        return false;
-      })
-      .map((r) => ({
-        id: r.entry_id,
-        action: r.action,
-        scope: r.scope,
-        targetId: r.target_id,
-        topic: r.topic,
-        text: r.text,
-        versionSeq: r.version_seq,
-      }));
+    if (rows.length === 0) return [];
+    const last = rows[rows.length - 1]!;
+    this.markSessionCursor(opts.sessionId, last.version_seq, subjectKey);
+    return rows.map((r) => ({
+      id: r.entry_id,
+      action: r.action,
+      scope: r.scope,
+      targetId: r.target_id,
+      topic: r.topic,
+      text: r.text,
+      versionSeq: r.version_seq,
+    }));
   }
 
   // ── Layer C & D: SQLite Scoped Search + CJK Bigram BM25 Auto-Recall ──
@@ -678,22 +694,20 @@ export class MemoryIndexStore {
     const now = Date.now();
     const scopeClauses: string[] = [];
     const params: Array<string | number> = [];
-
-    const want = (s: MemoryScope) => !opts.scope || opts.scope === s;
-    if (!opts.isGroup && want("team")) {
-      scopeClauses.push("(scope = 'team')");
-    }
-    if (!opts.isGroup && opts.userId && want("user")) {
-      scopeClauses.push("(scope = 'user' AND target_id = ?)");
-      params.push(opts.userId);
-    }
-    if (want("bot")) {
-      scopeClauses.push("(scope = 'bot' AND target_id = ?)");
-      params.push(opts.botId);
-    }
-    if (opts.isGroup && opts.roomId && want("room")) {
-      scopeClauses.push("(scope = 'room' AND target_id = ?)");
-      params.push(canonicalizeRoomId(opts.roomId));
+    const requestedScope = opts.scope ? assertMemoryScope(opts.scope) : undefined;
+    const targets = resolveVisibleMemoryTargets({
+      botId: opts.botId,
+      userId: opts.userId,
+      roomId: opts.roomId,
+      isGroup: opts.isGroup,
+    }).filter((target) => !requestedScope || target.scope === requestedScope);
+    for (const target of targets) {
+      if (target.scope === "global") {
+        scopeClauses.push("(scope = 'global')");
+      } else if (target.targetId) {
+        scopeClauses.push("(scope = ? AND target_id = ?)");
+        params.push(target.scope, target.targetId);
+      }
     }
     if (scopeClauses.length === 0) return [];
 
@@ -776,6 +790,7 @@ export class MemoryIndexStore {
   }): MemoryRecallHit[] {
     const queryTokens = tokenizeForBm25(opts.query);
     if (queryTokens.length === 0) return [];
+    if (opts.scope) assertMemoryScope(opts.scope);
 
     let candidates = this.listVisibleActiveEntries({
       botId: opts.botId,
@@ -788,10 +803,19 @@ export class MemoryIndexStore {
     });
     if (candidates.length === 0) return [];
 
-    if (opts.sessionId && opts.dedupInSession) {
+    const subjectKey = resolveMemorySubjectKey({
+      botId: opts.botId,
+      userId: opts.userId,
+      roomId: opts.roomId,
+      isGroup: opts.isGroup,
+    });
+    const recallSessionKey = opts.sessionId
+      ? memorySessionKey(opts.sessionId, subjectKey)
+      : undefined;
+    if (recallSessionKey && opts.dedupInSession) {
       const recalledRows = this.db
         .prepare("SELECT entry_id FROM memory_session_recalled WHERE session_id = ?")
-        .all(opts.sessionId) as Array<{ entry_id: string }>;
+        .all(recallSessionKey) as Array<{ entry_id: string }>;
       const already = new Set(recalledRows.map((r) => r.entry_id));
       candidates = candidates.filter((c) => !already.has(c.id));
       if (candidates.length === 0) return [];
@@ -814,14 +838,14 @@ export class MemoryIndexStore {
       const bump = this.db.prepare(
         "UPDATE memory_entries SET hit_count = hit_count + 1, last_recalled_at = ? WHERE id = ?",
       );
-      const markRecalled = opts.sessionId
+      const markRecalled = recallSessionKey
         ? this.db.prepare(
             "INSERT OR IGNORE INTO memory_session_recalled(session_id, entry_id, recalled_at) VALUES (?, ?, ?)",
           )
         : null;
       for (const hit of hits) {
         bump.run(now, hit.id);
-        markRecalled?.run(opts.sessionId!, hit.id, now);
+        if (recallSessionKey) markRecalled?.run(recallSessionKey, hit.id, now);
       }
     }
 
@@ -838,6 +862,11 @@ export class MemoryIndexStore {
   }
 
   setReviewCursor(lifelineKey: string, sessionId: string, lastSeq: number): void {
+    const existing = this.getReviewCursor(lifelineKey);
+    const nextSeq =
+      existing && existing.sessionId === sessionId
+        ? Math.max(existing.lastSeq, lastSeq)
+        : lastSeq;
     this.db
       .prepare(
         `INSERT INTO memory_review_cursors(lifeline_key, session_id, last_seq, updated_at)
@@ -847,19 +876,78 @@ export class MemoryIndexStore {
            last_seq = excluded.last_seq,
            updated_at = excluded.updated_at`,
       )
-      .run(lifelineKey, sessionId, lastSeq, Date.now());
+      .run(lifelineKey, sessionId, nextSeq, Date.now());
+  }
+
+  private managementScopeClauses(opts?: {
+    botId?: string;
+    roomId?: string;
+    scopeFilter?: string;
+    includeAll?: boolean;
+  }): { clauses: string[]; params: Array<string | number> } {
+    let scopeFilter: MemoryScope | undefined;
+    if (opts?.scopeFilter !== undefined) {
+      if (typeof opts.scopeFilter !== "string") {
+        throw new Error("Unsupported memory scope. Use global, bot, or channel.");
+      }
+      scopeFilter = assertMemoryScope(opts.scopeFilter);
+    }
+    const roomId = opts?.roomId?.trim();
+    if (roomId) {
+      if (scopeFilter && scopeFilter !== "channel") {
+        throw new Error("Memory scope " + scopeFilter + " is not accessible in a group channel");
+      }
+      return { clauses: ["scope = 'channel' AND target_id = ?"], params: [roomId] };
+    }
+    if (scopeFilter === "global") {
+      return { clauses: ["scope = 'global'"], params: [] };
+    }
+    if (scopeFilter === "bot") {
+      const botId = opts?.botId?.trim();
+      if (!botId) throw new Error("botId is required for bot memory scope");
+      return { clauses: ["scope = 'bot' AND target_id = ?"], params: [botId] };
+    }
+    if (scopeFilter === "channel") {
+      throw new Error("roomId is required for channel memory scope");
+    }
+    if (opts?.includeAll) {
+      return {
+        clauses: ["scope IN ('global', 'bot', 'channel') AND NOT (scope = 'channel' AND target_id LIKE 'dm:%')"],
+        params: [],
+      };
+    }
+    const botId = opts?.botId?.trim();
+    if (botId) {
+      return { clauses: ["scope = 'bot' AND target_id = ?"], params: [botId] };
+    }
+    return { clauses: ["0 = 1"], params: [] };
   }
 
   listActiveEntries(opts?: {
     botId?: string;
     roomId?: string;
-    scopeFilter?: MemoryScope;
+    scopeFilter?: string;
     includeAll?: boolean;
     limit?: number;
   }): IndexedMemoryRow[] {
     const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 500);
     const now = Date.now();
-    let rows: Array<{
+    const scopeWhere = this.managementScopeClauses(opts);
+    const clauses = [
+      "active = 1",
+      "(until_ms IS NULL OR until_ms >= ?)",
+      ...scopeWhere.clauses,
+    ];
+    const params: Array<string | number> = [now, ...scopeWhere.params];
+    const rows = this.db
+      .prepare(
+        `SELECT id, scope, target_id, topic, text, tags, pinned, until_ms, source, actor, added_at, version_seq, hit_count, last_recalled_at, active
+         FROM memory_entries
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY pinned DESC, scope ASC, target_id ASC, topic ASC, version_seq DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as Array<{
       id: string;
       scope: MemoryScope;
       target_id: string;
@@ -876,59 +964,6 @@ export class MemoryIndexStore {
       last_recalled_at: number | null;
       active: number;
     }>;
-
-    if (opts?.scopeFilter) {
-      const clauses = ["active = 1", "(until_ms IS NULL OR until_ms >= ?)", "scope = ?"];
-      const params: Array<string | number> = [now, opts.scopeFilter];
-      if (opts.scopeFilter === "bot" && opts.botId) {
-        clauses.push("target_id = ?");
-        params.push(opts.botId);
-      } else if (opts.scopeFilter === "room" && opts.roomId) {
-        clauses.push("target_id = ?");
-        params.push(canonicalizeRoomId(opts.roomId));
-      }
-      rows = this.db
-        .prepare(
-          `SELECT id, scope, target_id, topic, text, tags, pinned, until_ms, source, actor, added_at, version_seq, hit_count, last_recalled_at, active
-           FROM memory_entries
-           WHERE ${clauses.join(" AND ")}
-           ORDER BY pinned DESC, target_id ASC, topic ASC, version_seq DESC
-           LIMIT ?`,
-        )
-        .all(...params, limit) as typeof rows;
-    } else if (opts?.includeAll || (!opts?.botId && !opts?.roomId)) {
-      rows = this.db
-        .prepare(
-          `SELECT id, scope, target_id, topic, text, tags, pinned, until_ms, source, actor, added_at, version_seq, hit_count, last_recalled_at, active
-           FROM memory_entries
-           WHERE active = 1 AND (until_ms IS NULL OR until_ms >= ?)
-           ORDER BY pinned DESC, scope ASC, topic ASC, version_seq DESC
-           LIMIT ?`,
-        )
-        .all(now, limit) as typeof rows;
-    } else {
-      const clauses: string[] = ["scope IN ('team', 'user')"];
-      const params: Array<string | number> = [];
-      if (opts.botId) {
-        clauses.push("(scope = 'bot' AND target_id = ?)");
-        params.push(opts.botId);
-      }
-      if (opts.roomId) {
-        clauses.push("(scope = 'room' AND target_id = ?)");
-        params.push(opts.roomId);
-      }
-      rows = this.db
-        .prepare(
-          `SELECT id, scope, target_id, topic, text, tags, pinned, until_ms, source, actor, added_at, version_seq, hit_count, last_recalled_at, active
-           FROM memory_entries
-           WHERE active = 1
-             AND (until_ms IS NULL OR until_ms >= ?)
-             AND (${clauses.join(" OR ")})
-           ORDER BY pinned DESC, scope ASC, topic ASC, version_seq DESC
-           LIMIT ?`,
-        )
-        .all(now, ...params, limit) as typeof rows;
-    }
 
     return rows.map((r) => ({
       id: r.id,
@@ -949,15 +984,24 @@ export class MemoryIndexStore {
     }));
   }
 
-  listRetired(limit = 20): RetiredMemoryRow[] {
+  listRetired(limit = 20, filter?: {
+    botId?: string;
+    roomId?: string;
+    scopeFilter?: string;
+    includeAll?: boolean;
+  }): RetiredMemoryRow[] {
+    const scopeWhere = filter
+      ? this.managementScopeClauses(filter)
+      : { clauses: ["scope IN ('global', 'bot', 'channel')"], params: [] as Array<string | number> };
     const rows = this.db
       .prepare(
         `SELECT entry_id, scope, target_id, topic, text, reason, retired_by, retired_at
          FROM memory_retired
+         WHERE ` + scopeWhere.clauses.join(" AND ") + `
          ORDER BY seq DESC
          LIMIT ?`,
       )
-      .all(limit) as Array<{
+      .all(...scopeWhere.params, limit) as Array<{
       entry_id: string;
       scope: MemoryScope;
       target_id: string;
@@ -979,26 +1023,35 @@ export class MemoryIndexStore {
     }));
   }
 
-  getStats(): {
+  getStats(filter?: {
+    botId?: string;
+    roomId?: string;
+    scopeFilter?: string;
+    includeAll?: boolean;
+  }): {
     activeEntries: number;
     topicEntries: number;
     retiredEntries: number;
     versionSeq: number;
   } {
+    const scopeWhere = filter
+      ? this.managementScopeClauses(filter)
+      : { clauses: ["scope IN ('global', 'bot', 'channel')"], params: [] as Array<string | number> };
+    const whereSql = scopeWhere.clauses.join(" AND ");
     const active = (
       this.db
-        .prepare("SELECT COUNT(*) AS c FROM memory_entries WHERE active = 1")
-        .get() as { c?: number }
+        .prepare(`SELECT COUNT(*) AS c FROM memory_entries WHERE active = 1 AND ` + whereSql)
+        .get(...scopeWhere.params) as { c?: number }
     )?.c ?? 0;
     const topics = (
       this.db
-        .prepare("SELECT COUNT(*) AS c FROM memory_entries WHERE active = 1 AND topic != ''")
-        .get() as { c?: number }
+        .prepare(`SELECT COUNT(*) AS c FROM memory_entries WHERE active = 1 AND topic != '' AND ` + whereSql)
+        .get(...scopeWhere.params) as { c?: number }
     )?.c ?? 0;
     const retired = (
-      this.db.prepare("SELECT COUNT(*) AS c FROM memory_retired").get() as {
-        c?: number;
-      }
+      this.db
+        .prepare(`SELECT COUNT(*) AS c FROM memory_retired WHERE ` + whereSql)
+        .get(...scopeWhere.params) as { c?: number }
     )?.c ?? 0;
     return {
       activeEntries: active,
