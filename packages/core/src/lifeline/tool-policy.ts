@@ -1,6 +1,5 @@
-import { allowedDomains } from "./tool-access.js";
 import type { Context } from "cordis";
-import { BUILTIN_HOST_TOOLS } from "../agent/tool-registry.js";
+import { hostBuiltinPolicySpecs, toolAuthorized, type ToolPolicySpec } from "../agent/tool-registry.js";
 import type { EngineTurn } from "./turn.js";
 
 export function sessionToolPolicy(
@@ -8,8 +7,6 @@ export function sessionToolPolicy(
   { sessionId, req, hookResult, toolScope }: EngineTurn,
 ) {
   const baseDisabled = toolScope.disabledTools;
-  const allowed = allowedDomains(toolScope);
-
   const dynamicDisable = new Set<string>(baseDisabled);
   const dynamicEnable = new Set<string>([
     ...(req.bot.activeTools ?? []),
@@ -17,38 +14,45 @@ export function sessionToolPolicy(
   ]);
   const activatedDeferred = mizar.getActivatedTools(sessionId);
   const allowedDeferred = new Set<string>();
+  const specs: ToolPolicySpec[] = [
+    ...hostBuiltinPolicySpecs(mizar.codemodeOnly),
+    ...agentTools.definitions(),
+  ];
+  const authorizedNames = new Set<string>();
 
-  const applyDomain = (tools: readonly string[], allowed: boolean) => {
-    for (const t of tools) {
-      if (!allowed || baseDisabled.has(t)) {
-        dynamicDisable.add(t);
-        dynamicEnable.delete(t);
-        continue;
-      }
-      if (agentTools.isDeferred(t)) {
-        allowedDeferred.add(t);
-        const autoEnableDelegated =
-          t === "ask_back" && Boolean(req.delegatedWorkId);
-        if (activatedDeferred.has(t) || autoEnableDelegated) {
-          dynamicEnable.add(t);
-        }
-      } else {
-        dynamicEnable.add(t);
-      }
+  for (const tool of specs) {
+    const name = tool.name;
+    if (!toolAuthorized(toolScope, tool)) {
+      dynamicDisable.add(name);
+      dynamicEnable.delete(name);
+      continue;
     }
-  };
-
-  const hostBuiltinTools = mizar.codemodeOnly
-    ? BUILTIN_HOST_TOOLS.filter((t) => t !== "codemode")
-    : BUILTIN_HOST_TOOLS;
-  applyDomain([...hostBuiltinTools, ...agentTools.namesFor("host")], allowed.host);
-  applyDomain(agentTools.namesFor("team-admin"), allowed["team-admin"]);
-  applyDomain(agentTools.namesFor("team-collab"), allowed["team-collab"]);
-  applyDomain(agentTools.namesFor("channel-admin"), allowed["channel-admin"]);
-  applyDomain(agentTools.namesFor("channel-social"), allowed["channel-social"]);
+    authorizedNames.add(name);
+    if (agentTools.isDeferred(name)) {
+      allowedDeferred.add(name);
+      const autoEnableDelegated =
+        (name === "ask_back" &&
+          Boolean(req.delegatedWorkId && req.delegatedAttemptId)) ||
+        (name === "answer_work" &&
+          req.triggerSource === "peer" &&
+          req.systemReminderSource === "delegation" &&
+          !req.delegatedWorkId &&
+          (req.delegationDepth ?? 0) < 1);
+      if (activatedDeferred.has(name) || autoEnableDelegated || dynamicEnable.has(name)) {
+        dynamicEnable.add(name);
+      }
+    } else {
+      dynamicEnable.add(name);
+    }
+  }
+  if (toolScope.delegationRole || toolScope.verifyMode === true) {
+    for (const name of [...dynamicEnable]) {
+      if (!authorizedNames.has(name)) dynamicEnable.delete(name);
+    }
+  }
   for (const name of baseDisabled) dynamicEnable.delete(name);
   if (mizar.codemodeOnly && !baseDisabled.has("codemode")) {
-    if (allowed.host || dynamicEnable.size > 0 || allowedDeferred.size > 0) {
+    if (dynamicEnable.size > 0 || allowedDeferred.size > 0) {
       dynamicDisable.delete("codemode");
       dynamicEnable.add("codemode");
     } else {

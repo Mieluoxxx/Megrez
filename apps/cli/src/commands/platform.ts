@@ -196,13 +196,17 @@ Subcommands (requires owner credential sk_owner_*):
   enroll <host_id> [--json]         Mint a per-machine sk_machine_<host>_* key for a Computer
   revoke <host_id> [--json]         Revoke a Computer's key and evict it from the fleet immediately
   butler [set <bot@host>] [--json]  Show or designate the single authoritative personal Butler
-  rotate-owner [--json]             Rotate sk_owner_* and update local ~/.megrez/control-plane.json`);
+  rotate-owner [--json]             Rotate sk_owner_* and update local ~/.megrez/control-plane.json
+  owner-bind --platform <p> --account <id> --user <id> [--json]
+  owner-unbind --platform <p> --account <id> --user <id> [--json]
+  chief-grant --uuid <uuid> --epoch <epoch> [--json]
+                                    Issue a chief grant and write ~/.megrez/chief-grant.json (0600)`);
     return;
   }
 
   if (sub === "status") {
     const data = await callControlPlaneApi<{
-      butler: { address: string; epoch: number };
+      butler: { address: string; uuid?: string | null; epoch: number } | null;
       machines: Array<{ hostId: string; keyPrefix: string; revoked: boolean }>;
       hosts_online: number;
       hosts_total: number;
@@ -217,7 +221,11 @@ Subcommands (requires owner credential sk_owner_*):
     console.log(
       `Megrez Control Plane — hosts: ${data.hosts_online}/${data.hosts_total}, rooms: ${data.rooms_total}, uptime: ${upMin}m`,
     );
-    console.log(`  Active Butler: ${data.butler.address} (epoch ${data.butler.epoch})`);
+    console.log(
+      data.butler?.address
+        ? `  Active Butler: ${data.butler.address} (epoch ${data.butler.epoch})`
+        : "  Active Butler: vacant",
+    );
     console.log(`  Enrolled Computers (${data.machines.length}):`);
     for (const m of data.machines) {
       console.log(`    - ${m.hostId}  key=${m.keyPrefix}…  ${m.revoked ? "REVOKED" : "active"}`);
@@ -268,9 +276,15 @@ Subcommands (requires owner credential sk_owner_*):
       else console.log(`Active Butler set to ${res.butler.address} (epoch ${res.butler.epoch})`);
       return;
     }
-    const status = await callControlPlaneApi<{ butler: { address: string; epoch: number } }>("/v1/cp/status");
+    const status = await callControlPlaneApi<{
+      butler: { address: string; uuid?: string | null; epoch: number } | null;
+    }>("/v1/cp/status");
     if (flags.json) console.log(JSON.stringify(status.butler, null, 2));
-    else console.log(`Active Butler: ${status.butler.address} (epoch ${status.butler.epoch})`);
+    else if (status.butler?.address) {
+      console.log(`Active Butler: ${status.butler.address} (epoch ${status.butler.epoch})`);
+    } else {
+      console.log("Active Butler: vacant");
+    }
     return;
   }
 
@@ -289,6 +303,96 @@ Subcommands (requires owner credential sk_owner_*):
     return;
   }
 
+  if (sub === "owner-bind" || sub === "owner-unbind") {
+    const pick = (flag: string, index: number): string => {
+      const value = flags[flag];
+      if (typeof value === "string" && value.trim()) return value.trim();
+      const item = positional[index];
+      return typeof item === "string" ? item.trim() : "";
+    };
+    const platform = pick("platform", 0);
+    const accountId = pick("account", 1);
+    const userId = pick("user", 2);
+    if (!platform || !accountId || !userId) {
+      throw new Error(
+        `Usage: megrez cp ${sub} --platform <platform> --account <account_id> --user <user_id> [--json]`,
+      );
+    }
+    const action = sub === "owner-bind" ? "bind" : "unbind";
+    const res = await callControlPlaneApi<{ ok?: boolean }>("/v1/cp/owner-binding", {
+      method: "POST",
+      body: {
+        action,
+        platform,
+        account_id: accountId,
+        user_id: userId,
+      },
+    });
+    if (res.ok === false) throw new Error("Control plane rejected owner binding update");
+    const summary = {
+      ok: true,
+      action,
+      platform,
+      account_id: accountId,
+      user_id: userId,
+    };
+    if (flags.json) console.log(JSON.stringify(summary, null, 2));
+    else console.log(`Owner binding ${action} completed for ${platform}:${accountId}:${userId}.`);
+    return;
+  }
+
+  if (sub === "chief-grant") {
+    const uuid =
+      typeof flags.uuid === "string" ? flags.uuid.trim() : (positional[0]?.trim() ?? "");
+    const epochRaw =
+      typeof flags.epoch === "string" ? flags.epoch.trim() : (positional[1]?.trim() ?? "");
+    if (!uuid || !/^\d+$/.test(epochRaw)) {
+      throw new Error("Usage: megrez cp chief-grant --uuid <uuid> --epoch <epoch> [--json]");
+    }
+    const epoch = Number(epochRaw);
+    if (!Number.isSafeInteger(epoch)) {
+      throw new Error("Invalid chief grant epoch");
+    }
+    const res = await callControlPlaneApi<{
+      ok?: boolean;
+      uuid?: unknown;
+      epoch?: unknown;
+      token?: unknown;
+    }>("/v1/cp/chief-grant", {
+      method: "POST",
+      body: { uuid, epoch },
+    });
+    if (
+      res.ok !== true ||
+      typeof res.uuid !== "string" ||
+      res.uuid !== uuid ||
+      typeof res.epoch !== "number" ||
+      res.epoch !== epoch ||
+      typeof res.token !== "string" ||
+      !res.token.trim()
+    ) {
+      throw new Error("Control plane returned an invalid chief grant response");
+    }
+    const grantFile = path.join(resolveMegrezHome(), "chief-grant.json");
+    writeFileSecure(
+      grantFile,
+      `${JSON.stringify({ uuid: res.uuid, epoch: res.epoch, token: res.token }, null, 2)}\n`,
+      0o600,
+    );
+    if (flags.json) {
+      console.log(
+        JSON.stringify(
+          { ok: true, uuid: res.uuid, epoch: res.epoch, grant_path: grantFile },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(`Stored chief grant for ${res.uuid} (epoch ${res.epoch}) at ${grantFile}`);
+    }
+    return;
+  }
+
   throw new Error(`Unknown cp subcommand: "${sub}". Run "megrez cp --help".`);
 }
 
@@ -301,7 +405,7 @@ export async function runDaemonCommand(argv: string[]): Promise<void> {
     console.log(`Usage: megrez daemon <subcommand> [options]
 
 Subcommands:
-  install [--host <id>] [--as-butler]  Install ~/.local/bin/megrez, link skills, and register OS daemon
+  install [--host <id>]  Install ~/.local/bin/megrez, link skills, and register OS daemon
   start | stop | restart | status      Control the resident Megrez gateway daemon (launchd / systemd)
   logs                                 Show recent daemon logs`);
     return;
@@ -315,6 +419,9 @@ Subcommands:
   const uid = process.getuid ? process.getuid() : 501;
 
   if (sub === "install") {
+    if (flags["as-butler"] !== undefined) {
+      throw new Error("--as-butler is no longer supported; Chief is appointed only by Control Plane");
+    }
     const wrapper = installMegrezCliWrapper(rootDir);
     const linkedSkills = linkMegrezSkills(rootDir);
     const hostId =
@@ -324,9 +431,8 @@ Subcommands:
     const megHome = resolveMegrezHome();
     const ymlPath = path.join(megHome, "megrez.yml");
     if (!existsSync(ymlPath)) {
-      const asButler = Boolean(flags["as-butler"]);
-      const botId = asButler ? "chief" : `${hostId}-ops`;
-      const botName = asButler ? `${hostId.toUpperCase()} Chief` : `${hostId} 运维`;
+      const botId = `${hostId}-ops`;
+      const botName = `${hostId} 运维`;
       const yml = [
         "herdr:",
         "  enabled: true",
@@ -334,7 +440,6 @@ Subcommands:
         "  bindHost: 0.0.0.0",
         "  port: 7878",
         "  enableHerdrCore: true",
-        asButler ? "mainBotIds:\n  - chief" : "mainBotIds: []",
         `defaultBotId: ${botId}`,
         "bots:",
         `  - id: ${botId}`,

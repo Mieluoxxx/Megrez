@@ -122,12 +122,12 @@ function renderChiefPolicySection(tasks: BoardTaskBrief[]): string {
   const lines: string[] = [
     `<nsherdr_tasks_policy role="chief" active="${active.length}" in_review="${inReview.length}" blocked="${blocked.length}">`,
     "You have direct first-class access to the NSHerdr Tasks Board via `task_list`, `task_get`, `task_create`, `task_update`, `task_delete`, `task_comment`, `task_issue`, and `task_dep`.",
-    "## Coordinator Dispatch Rule (Strict)",
-    "1. For any concrete coding or repository change, ALWAYS use `task_create` with `title`, self-contained `description` including goal and acceptance criteria, and `projectPath`. Use task_list({projectsOnly:true}) for projectId. Keep project and priority out of titles. Priority is display-only.",
-    "2. NEVER edit repository source files directly in this main chat once the owner confirms a coding task. Create the task with `task_create`, report `#<number>` and assigned executor to the owner, and track/review its handoff.",
-    "3. Choose the specialist Bot UUID from `list_bots` or `federation_list_bots`. If no specialist owns the project, omit `executor` to use the primary local Bot.",
+    "## Task Board Guidance",
+    "- Use `task_create` for tracked engineering or repository work with `title`, self-contained `description` including goal and acceptance criteria, and `projectPath`. Use task_list({projectsOnly:true}) for projectId. Keep project and priority out of titles. Priority is display-only.",
+    "- Ordinary conversation stays in chat unless the user asks to track the work on the board.",
+    "- Choose the specialist Bot UUID from `list_bots` or `federation_list_bots`. If no specialist owns the project, omit `executor` to use the primary local Bot.",
     createRule,
-    "4. Use `task_comment` to send review feedback or wake a continuation run, `task_issue` to file/list/resolve bot-attributed issues, and `task_update` to mark verified tasks `done`.",
+    "- Use `task_comment` for feedback or progress updates, `task_issue` to file/list/resolve bot-attributed issues, and `task_update` to update board state.",
   ];
 
   if (active.length > 0) {
@@ -151,7 +151,7 @@ function renderTaskRunPolicySection(): string {
     "- Decompose complex work with `task_create({ parent: \"#<N>\", ... })` when helpful, and post progress updates with `task_comment`.",
     "- Report review findings or concrete defects with `task_issue` (attributed to your Bot identity) and resolve them when addressed.",
     createRule,
-    "- REQUIRED before ending your turn: call `task_finish({ task: \"#<N>\", status: \"in_review\" | \"blocked\", summary: \"What changed & how verified\" })` so the board records your verdict cleanly.",
+    "- When the task is ready for review or blocked, call `task_finish({ task: \"#<N>\", status: \"in_review\" | \"blocked\", summary: \"What changed & how verified\" })` to record the verdict on the board.",
     `</nsherdr_task_run_policy>`,
   ].join("\n");
 }
@@ -199,14 +199,7 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
   private resolveCallerActor(
     tctx?: Partial<ToolExecutionContext>,
   ): { kind: "agent"; id: string; name: string } | undefined {
-    let rawBotId = String(tctx?.botId ?? "").trim();
-    if (!rawBotId && typeof tctx?.lifelineKey === "string") {
-      const key = tctx.lifelineKey.trim();
-      const parts = key.split(":");
-      if ((parts[0] === "task" || parts[0] === "dm") && parts[1]?.trim()) {
-        rawBotId = parts[1].trim();
-      }
-    }
+    const rawBotId = String(tctx?.botId ?? "").trim();
     if (!rawBotId) return undefined;
 
     const localHost = this.getHostId();
@@ -262,8 +255,7 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
       }
     }
 
-    // Fall back to federated fleet directory for remote hosts (or unambiguous bare bot ids / UUIDs).
-    if (typeof this.ctx.federation?.discoverPeers === "function") {
+    if (input && typeof this.ctx.federation?.discoverPeers === "function") {
       try {
         const peers = await this.ctx.federation.discoverPeers();
         for (const peer of peers) {
@@ -278,7 +270,7 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
               ? bUuid.toLowerCase() === input.toLowerCase()
               : bAddr === parsed.canonical ||
                 bId === parsed.botId ||
-                (!hasExplicitHost && Boolean(input) && bName.toLowerCase() === input.toLowerCase());
+                (!hasExplicitHost && bName.toLowerCase() === input.toLowerCase());
             if (matched) {
               return {
                 kind: "megrez",
@@ -291,8 +283,12 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
           }
         }
       } catch {
-        // Fleet discovery unavailable; fall through to canonical address fallback.
+        // Fleet discovery unavailable.
       }
+    }
+
+    if (input) {
+      throw new Error(`Bot "${input}" not found on host "${localHost}" or trusted peers.`);
     }
 
     return {
@@ -311,9 +307,7 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
           return { extraDisabledTools: ["task_finish"] };
         }
 
-        const isTaskSession =
-          ctx.lifelineKey.startsWith("task:") ||
-          ctx.input.includes('<session_hook source="nsherdr-tasks" mode="task-run">');
+        const isTaskSession = ctx.lifelineKey.startsWith(`task:${ctx.bot.id}:`);
 
         if (isTaskSession) {
           return {
@@ -396,6 +390,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     await tools.registerTool<{ archived?: boolean; projectId?: string; projectsOnly?: boolean }>(
       {
         name: "task_list",
+        capability: "team-collab",
+        annotations: { readOnlyHint: true, idempotentHint: true },
         description: "List unarchived tasks, filter by project ID or request only the project directory.",
         parameters: {
           type: "object",
@@ -427,6 +423,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     await tools.registerTool<{ task: string }>(
       {
         name: "task_get",
+        capability: "team-collab",
+        annotations: { readOnlyHint: true, idempotentHint: true },
         description:
           "Get full details of a task on the NSHerdr Tasks Board by `#number` or task id (including workspace/LayerFS info, runs, dependencies, subtasks, activities).",
         parameters: {
@@ -468,6 +466,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     }>(
       {
         name: "task_create",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
         description: `Create a tracked NSHerdr task or subtask (with parent). ${createRule}`,
         parameters: {
           type: "object",
@@ -593,6 +593,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     }>(
       {
         name: "task_update",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
         description:
           "Update a task's title, description, status (`todo|in_progress|in_review|done|blocked|cancelled`), or assigned Megrez Bot (`executor`), or start/stop its run.",
         parameters: {
@@ -648,6 +650,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     await tools.registerTool<{ task: string }>(
       {
         name: "task_delete",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
         description:
           "Delete a task from the NSHerdr Tasks Board by `#number` or task id and release its workspace (fails if a run is currently active).",
         parameters: {
@@ -684,6 +688,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     }>(
       {
         name: "task_comment",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
         description:
           "Post a comment on a task. Steers an active run or wakes a continuation run in the task's session unless `wake: false`.",
         parameters: {
@@ -728,6 +734,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     }>(
       {
         name: "task_issue",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
         description:
           "File, list, resolve, or reopen structured issues on a task. Automatically attributes the issue author/resolver to the calling Bot (`{ kind: \"agent\", id, name }`).",
         parameters: {
@@ -800,6 +808,12 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
             }
 
             if (action === "resolve" || action === "reopen") {
+              if (!actor) {
+                return {
+                  text: `task_issue ${action} requires trusted caller identity.`,
+                  isError: true,
+                };
+              }
               const issueId = String(args.issue ?? "").trim();
               if (!issueId) {
                 return {
@@ -818,6 +832,12 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
             }
 
             if (action === "add") {
+              if (!actor) {
+                return {
+                  text: "task_issue add requires trusted caller identity.",
+                  isError: true,
+                };
+              }
               const body = String(args.body ?? "").trim();
               if (!body) {
                 return {
@@ -873,6 +893,10 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     }>(
       {
         name: "task_finish",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
+        allowInSession: (meta) =>
+          Boolean(meta.botId && meta.lifelineKey?.startsWith(`task:${meta.botId}:`)),
         description:
           "Hand off the active task run with a clear summary and verdict (`in_review` when completed & verified, or `blocked` when owner input is required).",
         parameters: {
@@ -884,7 +908,13 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
             summary: { type: "string" },
           },
         },
-        execute: async (args) => {
+        execute: async (args, tctx) => {
+          if (!tctx?.botId || !tctx.lifelineKey?.startsWith(`task:${tctx.botId}:`)) {
+            return {
+              text: "task_finish is only available in a task session.",
+              isError: true,
+            };
+          }
           try {
             const res = await call({
               op: "finish",
@@ -912,6 +942,8 @@ export class TasksBridgeService extends Service<TasksBridgeConfig> {
     }>(
       {
         name: "task_dep",
+        capability: "team-collab",
+        annotations: { readOnlyHint: false },
         description: "Add or remove a DAG dependency edge (`task` waits on `dependsOn`).",
         parameters: {
           type: "object",

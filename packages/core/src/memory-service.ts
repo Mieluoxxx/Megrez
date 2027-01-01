@@ -10,11 +10,23 @@ import type {
 } from "./control-plane-memory.js";
 import { parseBotAddress } from "./federation.js";
 import { Service } from "./runtime.js";
-import { MemoryStore, type MemoryScope } from "./memory.js";
+import {
+  MemoryStore,
+  assertMemoryScope,
+  dmMemoryChannelId,
+  parseDelegatedWorkContext,
+  resolveMemorySubjectKey,
+  type MemoryScope,
+} from "./memory.js";
 import { MemoryIndexStore } from "./memory-index.js";
 import { currentRequest } from "./group-memory/input.js";
 import { runMemoryIdleReview } from "./memory-reviewer.js";
 import { registerMemoryTools } from "./memory-tools.js";
+
+export interface ChiefAuthoritySnapshot {
+  uuid: string;
+  epoch: number;
+}
 
 export interface MemoryServiceConfig {
   memoryDir?: string;
@@ -43,12 +55,29 @@ const MEMORY_GOVERNANCE_RULES = [
 ].join("\n");
 
 export function resolveUserMemoryTargetId(
-  _userId?: string,
-  _platform?: string,
-  _isOwner?: boolean,
+  userId?: string,
+  platform?: string,
+  isOwner?: boolean,
+  accountId?: string,
+  botUuid?: string,
 ): string {
-  // Single-owner Octopus model: L1 owner profile always maps to canonical "owner".
-  return "owner";
+  const user = String(userId ?? "").trim();
+  const plat = String(platform ?? "").trim().toLowerCase();
+  const account = String(accountId ?? "").trim();
+  const uuid = String(botUuid ?? "").trim().toLowerCase();
+  if (!user || !plat || !account || !uuid) {
+    throw new Error(
+      "Incomplete memory identity context: platform, accountId, userId, and botUuid are required.",
+    );
+  }
+  const prefix = isOwner ? "owner" : "guest";
+  return [
+    prefix,
+    encodeURIComponent(plat),
+    encodeURIComponent(account),
+    encodeURIComponent(user),
+    encodeURIComponent(uuid),
+  ].join(":");
 }
 
 function optionalStr(v: unknown): string | undefined {
@@ -62,27 +91,25 @@ export function normalizeMemoryScopeInput(
   raw: unknown,
   isGroup: boolean,
 ): MemoryScope | null {
-  const s = (optionalStr(raw) ?? "chat").toLowerCase();
-  if (!s || s === "chat" || s === "current" || s === "default") {
-    return isGroup ? "room" : "bot";
+  if (raw === undefined || raw === null) {
+    return isGroup ? "channel" : "bot";
   }
-  if (s === "bot" || s === "own" || s === "local") return "bot";
-  if (s === "channel" || s === "room" || s === "group") return "room";
-  if (s === "global" || s === "fleet" || s === "team" || s === "shared" || s === "owner" || s === "user") return "team";
+  if (typeof raw !== "string") return null;
+  const s = raw.trim().toLowerCase();
+  if (s === "global" || s === "bot" || s === "channel") return s;
   return null;
 }
 
 export function toGlobalScopeName(scope: MemoryScope): "global" | null {
-  if (scope === "team" || scope === "user") return "global";
-  return null;
+  return scope === "global" ? "global" : null;
 }
 
 /**
  * Octopus Neural Memory Service (`ctx.megrezMemory`):
- * - L1 Global SSOT (`owner` + `fleet`): stored on Control Plane (`cp-node`) with monotonic `memory_rev`,
- *   mirrored locally to `~/.megrez/memory/users/owner/` and `~/.megrez/memory/team/` for offline resilience.
+ * - L1 Global SSOT (`global`): stored on Control Plane (`cp-node`) with monotonic `memory_rev`,
+ *   mirrored locally to `~/.megrez/memory/team/` as a read-only offline view.
  * - L2 Local Tentacle (`bot`): stored on each Bot's own host (`~/.megrez/memory/bots/<botId>/`).
- * - L3 Plugin Channel (`channel` -> `rooms/<id>/`): registered dynamically by channel plugins via Koishi ForkScope.
+ * - L3 Channel (`channel` -> `rooms/<id>/`): isolated per group channel or private conversation.
  * - Indexing: SQLite FTS5 + CJK Bigram BM25 with synonym `tags`, KV-cache-stable frozen snapshots,
  *   incremental `<memory_delta>`, and turn-start `<memory_recall>`.
  */
@@ -101,7 +128,6 @@ export class MemoryService extends Service<MemoryServiceConfig> {
   private readonly channelRegistrations = new Map<string, ChannelMemoryRegistration>();
   private memoryRev = 0;
   private cachedProposals: ControlPlaneMemoryProposal[] = [];
-  private localProposals: ControlPlaneMemoryProposal[] = [];
   private stopping = false;
 
   constructor(ctx: Context, config: MemoryServiceConfig = {}) {
@@ -145,10 +171,9 @@ export class MemoryService extends Service<MemoryServiceConfig> {
   }
 
   isChiefBot(botId?: string): boolean {
-    if (!botId) return false;
-    const team = this.ctx.team;
-    if (!team) return botId === "chief";
-    return Boolean(team.isMainBot(botId));
+    const id = botId?.trim();
+    if (!id) return false;
+    return Boolean(this.ctx.team?.isMainBot(id));
   }
 
   getMemoryRev(): number {
@@ -156,25 +181,31 @@ export class MemoryService extends Service<MemoryServiceConfig> {
   }
 
   getPendingProposals(): ControlPlaneMemoryProposal[] {
-    if (this.ctx.federation?.hasControlPlane()) {
-      return this.cachedProposals.filter((p) => p.status === "pending");
-    }
-    return this.localProposals.filter((p) => p.status === "pending");
+    if (!this.ctx.federation?.hasControlPlane()) return [];
+    return this.cachedProposals.filter((p) => p.status === "pending");
   }
 
   /**
    * Called by FederationService whenever Control Plane `memory_rev` advances.
-   * Updates local Markdown mirrors for `owner` and `fleet` and re-syncs SQLite deltas.
+   * Updates the local global Markdown mirror and re-syncs SQLite deltas.
    */
   applyControlPlaneSync(payload: {
     rev: number;
     entries: ControlPlaneMemoryEntry[];
     proposals: ControlPlaneMemoryProposal[];
   }): void {
+    for (const entry of payload.entries) {
+      if (entry.scope !== "global") {
+        throw new Error("Unsupported global memory scope in Control Plane sync: " + String(entry.scope));
+      }
+    }
+    for (const proposal of payload.proposals ?? []) {
+      if (proposal.targetScope !== "global") {
+        throw new Error("Unsupported global memory proposal scope in Control Plane sync: " + String(proposal.targetScope));
+      }
+    }
     const globalEntries = payload.entries.filter((e) => !e.deleted);
-    this.store.replaceSharedMirror("team", globalEntries);
-    // Clear legacy users/owner mirror so global entries are never duplicated in frozen snapshots.
-    this.store.replaceSharedMirror("user", []);
+    this.store.replaceSharedMirror("global", globalEntries);
     this.index.syncFromMarkdown(this.store, { recordDeltas: true });
     this.memoryRev = payload.rev;
     this.cachedProposals = payload.proposals ?? [];
@@ -188,65 +219,115 @@ export class MemoryService extends Service<MemoryServiceConfig> {
       botId?: string;
       userId?: string;
       platform?: string;
+      accountId?: string;
       isGroup?: boolean;
       roomId?: string;
       channelId?: string;
       isOwner?: boolean;
+      lifelineKey?: string;
+      delegatedWorkId?: string;
+      delegatedAttemptId?: string;
     };
   }): { ok: true; scope: MemoryScope; targetId?: string; remoteBotAddress?: string } | { ok: false; error: string } {
     const isGroup = Boolean(opts.tctx.isGroup);
-    const scope = normalizeMemoryScopeInput(opts.rawScope, isGroup);
+    const isOwner = opts.tctx.isOwner === true;
+    const actorId = opts.tctx.botId?.trim();
+    if (!actorId) {
+      return { ok: false, error: "Missing trusted bot identity context." };
+    }
+    const delegation = parseDelegatedWorkContext(opts.tctx);
+    if (delegation.state !== "none") {
+      return {
+        ok: false,
+        error: delegation.state === "invalid"
+          ? "Invalid delegated work context."
+          : "Delegated work context cannot authorize memory scopes.",
+      };
+    }
+    let resolvedUser: string | undefined;
+    if (!isGroup) {
+      try {
+        resolvedUser = resolveUserMemoryTargetId(
+          opts.tctx.userId,
+          opts.tctx.platform,
+          isOwner,
+          opts.tctx.accountId,
+          this.ctx.team?.getBot(actorId)?.uuid,
+        );
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    const hasExplicitScope = opts.rawScope !== undefined && opts.rawScope !== null;
+    const scope = hasExplicitScope
+      ? normalizeMemoryScopeInput(opts.rawScope, isGroup)
+      : isGroup
+        ? "channel"
+        : isOwner
+          ? "bot"
+          : "channel";
     if (!scope) {
       return {
         ok: false,
-        error: `Unsupported scope "${String(opts.rawScope)}". Use "owner", "fleet", "bot", or "channel".`,
+        error: `Unsupported scope "${String(opts.rawScope)}". Use "global", "bot", or "channel".`,
       };
     }
-    const actorId = opts.tctx.botId || "chief";
-    const isChief = this.isChiefBot(actorId) || Boolean(opts.tctx.isOwner && actorId === "chief");
-
-    if (scope === "team" || scope === "user") {
+    const isChief = this.isChiefBot(actorId);
+    if (scope === "global") {
       if (isGroup) {
         return {
           ok: false,
-          error: "Global L1 memory (scope='global') is strictly excluded inside external group channels.",
+          error: "Global memory is strictly excluded inside external group channels.",
+        };
+      }
+      if (!isOwner) {
+        return {
+          ok: false,
+          error: "Global memory is only accessible in an authorized private governance context.",
         };
       }
       if (opts.mode === "write" && !isChief) {
         return {
           ok: false,
-          error:
-            "Only chief can write L1 global memory directly. Use `propose_memory(...)` to submit a proposal.",
+          error: "Only chief can write global memory directly. Use propose_memory to submit a proposal.",
         };
       }
-      return { ok: true, scope: "team" };
+      return { ok: true, scope: "global" };
     }
-
-    if (scope === "room") {
-      if (!isGroup) {
-        return {
-          ok: false,
-          error: "Channel memory (scope='channel') is only accessible inside a group channel.",
-        };
+    if (scope === "channel") {
+      if (isGroup) {
+        const roomId = (opts.tctx.roomId ?? opts.tctx.channelId)?.trim();
+        if (!roomId) return { ok: false, error: "Cannot resolve current channel/room ID." };
+        if (roomId.startsWith("fed:")) {
+          return { ok: false, error: "Federated room memory belongs to the Control Plane." };
+        }
+        return { ok: true, scope: "channel", targetId: roomId };
       }
-      const roomId = opts.tctx.roomId ?? opts.tctx.channelId;
-      if (!roomId) return { ok: false, error: "Cannot resolve current channel/room ID." };
-      return { ok: true, scope: "room", targetId: roomId };
+      if (!resolvedUser) {
+        return { ok: false, error: "Incomplete trusted identity context." };
+      }
+      return {
+        ok: true,
+        scope: "channel",
+        targetId: dmMemoryChannelId(actorId, resolvedUser),
+      };
     }
-
-    // scope === "bot"
-    if (isGroup && opts.mode === "write" && !opts.tctx.isOwner) {
+    if (isGroup) {
       return {
         ok: false,
-        error: "In group chats, only the owner can modify Bot memory. Use scope='channel' for group memory.",
+        error: "Bot memory is not accessible from external group channels.",
+      };
+    }
+    if (!isOwner) {
+      return {
+        ok: false,
+        error: "Bot memory is only accessible in the owner's private context.",
       };
     }
     const requestedBotRef = optionalStr(opts.targetBotRef);
     if (!requestedBotRef) {
       return { ok: true, scope: "bot", targetId: actorId };
     }
-
-    // Cross-host `bot@host` support for Chief
     const localHost = this.ctx.federation?.hostId ?? "local";
     if (requestedBotRef.includes("@")) {
       const parsed = parseBotAddress(requestedBotRef, localHost);
@@ -261,19 +342,28 @@ export class MemoryService extends Service<MemoryServiceConfig> {
       if (localTarget.id !== actorId && !isChief) {
         return { ok: false, error: "Only chief can access another Bot's memory." };
       }
-      return { ok: true, scope: "bot", targetId: localTarget.id };
+      return {
+        ok: true,
+        scope: "bot",
+        targetId: localTarget.id,
+        ...(localTarget.id !== actorId ? { remoteBotAddress: `${localTarget.id}@${localHost}` } : {}),
+      };
     }
-
     const targetBot = this.ctx.team?.findBotByRef(requestedBotRef);
     if (!targetBot) return { ok: false, error: `Bot "${requestedBotRef}" not found.` };
     if (targetBot.id !== actorId && !isChief) {
       return { ok: false, error: "Only chief can access another Bot's memory." };
     }
-    return { ok: true, scope: "bot", targetId: targetBot.id };
+    return {
+      ok: true,
+      scope: "bot",
+      targetId: targetBot.id,
+      ...(targetBot.id !== actorId ? { remoteBotAddress: `${targetBot.id}@${localHost}` } : {}),
+    };
   }
 
   async rememberEntry(opts: {
-    scope: MemoryScope;
+    scope: string;
     targetId?: string;
     remoteBotAddress?: string;
     text: string;
@@ -283,42 +373,85 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     actor: string;
     pinned?: boolean;
     until?: string;
+    chiefAuthority?: ChiefAuthoritySnapshot;
   }): Promise<{ ok: boolean; message: string }> {
-    if (opts.remoteBotAddress && this.ctx.federation) {
-      await this.ctx.federation.proxyRemoteBotMemory(opts.remoteBotAddress, "mutate", {
-        action: "add",
-        text: opts.text,
-        topic: opts.topic,
-        tags: opts.tags,
-        pinned: opts.pinned,
-        until: opts.until,
-        actor: opts.actor,
-      });
+    let scope: MemoryScope;
+    try {
+      scope = assertMemoryScope(opts.scope);
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+    if (opts.remoteBotAddress) {
+      if (scope !== "bot") {
+        return { ok: false, message: "Remote bot memory only supports the bot scope." };
+      }
+      if (!this.ctx.federation) {
+        return { ok: false, message: "Federation unavailable for remote bot memory." };
+      }
+      if (!this.ctx.federation.hasControlPlane()) {
+        return { ok: false, message: "Control Plane unavailable for remote bot memory." };
+      }
+      try {
+        const remote = await this.ctx.federation.proxyRemoteBotMemory(
+          opts.remoteBotAddress,
+          "mutate",
+          {
+            action: "add",
+            text: opts.text,
+            topic: opts.topic,
+            tags: opts.tags,
+            pinned: opts.pinned,
+            until: opts.until,
+            actor: opts.actor,
+          },
+          opts.chiefAuthority,
+        );
+        if (remote.ok !== true) {
+          return { ok: false, message: String(remote.reason ?? remote.error ?? "Remote bot memory mutation failed") };
+        }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
       return { ok: true, message: `Saved remote bot memory on ${opts.remoteBotAddress}.` };
     }
-
-    const globalScope = toGlobalScopeName(opts.scope);
-    if (globalScope && this.ctx.federation?.hasControlPlane()) {
-      const res = await this.ctx.federation.mutateControlPlaneMemory({
-        action: "add",
-        scope: globalScope,
-        topic: opts.topic,
-        text: opts.text,
-        tags: opts.tags,
-        pinned: opts.pinned,
-        until: opts.until,
-        actor: opts.actor,
-      });
+    const globalScope = toGlobalScopeName(scope);
+    if (globalScope) {
+      if (!this.ctx.federation?.hasControlPlane()) {
+        return { ok: false, message: "Global memory is owned by the Control Plane and unavailable offline." };
+      }
+      let res: {
+        ok: boolean;
+        rev?: number;
+        entry?: ControlPlaneMemoryEntry | null;
+        changes?: number;
+        reason?: string;
+      };
+      try {
+        res = await this.ctx.federation.mutateControlPlaneMemory(
+          {
+            action: "add",
+            scope: globalScope,
+            topic: opts.topic,
+            text: opts.text,
+            tags: opts.tags,
+            pinned: opts.pinned,
+            until: opts.until,
+            actor: opts.actor,
+          },
+          opts.chiefAuthority,
+        );
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
       if (!res.ok) return { ok: false, message: res.reason || "Failed to save global memory" };
       return {
         ok: true,
-        message: `Saved L1 ${globalScope} memory on Control Plane (rev=${res.rev ?? this.memoryRev}).`,
+        message: `Saved global memory on Control Plane (rev=${res.rev ?? this.memoryRev}).`,
       };
     }
-
     const res = await this.store.remember({
-      scope: opts.scope,
-      targetId: opts.scope === "user" ? "owner" : opts.targetId,
+      scope,
+      targetId: opts.targetId,
       topic: opts.topic,
       tags: opts.tags,
       text: opts.text,
@@ -330,7 +463,7 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     this.index.syncFromMarkdown(this.store, { recordDeltas: true });
     return {
       ok: true,
-      message: `Saved memory to ${opts.scope}${opts.targetId ? `:${opts.targetId}` : ""}${res.topic ? `/${res.topic}` : ""}.`,
+      message: `Saved memory to ${scope}${opts.targetId ? `:${opts.targetId}` : ""}${res.topic ? `/${res.topic}` : ""}.`,
     };
   }
 
@@ -347,8 +480,20 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     const cleanText = String(opts.text ?? "").replace(/\s+/g, " ").trim();
     if (!cleanText) return { ok: false, message: "Proposal text is required." };
 
-    if (this.ctx.federation?.hasControlPlane()) {
-      const res = await this.ctx.federation.submitControlPlaneProposal({
+    if (!this.ctx.federation?.hasControlPlane()) {
+      return { ok: false, message: "Control Plane unavailable; global memory proposals require the Control Plane." };
+    }
+    if (opts.targetScope !== undefined && opts.targetScope !== "global") {
+      return { ok: false, message: `Unsupported memory scope "${String(opts.targetScope)}". Use "global".` };
+    }
+    let res: {
+      ok: boolean;
+      proposal?: ControlPlaneMemoryProposal;
+      deduplicated?: boolean;
+      reason?: string;
+    };
+    try {
+      res = await this.ctx.federation.submitControlPlaneProposal({
         fromBot: opts.fromBot,
         targetScope: "global",
         action: opts.action ?? "add",
@@ -358,40 +503,18 @@ export class MemoryService extends Service<MemoryServiceConfig> {
         tags: opts.tags,
         reason: opts.reason,
       });
-      if (!res.ok) return { ok: false, message: res.reason || "Failed to submit proposal" };
-      return {
-        ok: true,
-        id: res.proposal?.id,
-        deduplicated: res.deduplicated,
-        message: res.deduplicated
-          ? `Proposal already pending (${res.proposal?.id}).`
-          : `Submitted global memory proposal (${res.proposal?.id}) for Chief/Owner approval.`,
-      };
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
-
-    const dup = this.localProposals.find(
-      (p) => p.status === "pending" && p.text.toLowerCase() === cleanText.toLowerCase(),
-    );
-    if (dup) {
-      return { ok: true, id: dup.id, deduplicated: true, message: `Proposal already pending (${dup.id}).` };
-    }
-    const id = `mp-local-${Date.now().toString(36)}`;
-    this.localProposals.unshift({
-      id,
-      fromBot: opts.fromBot,
-      targetScope: "global",
-      action: opts.action ?? "add",
-      topic: opts.topic ?? "",
-      text: cleanText,
-      matchText: opts.matchText ?? null,
-      tags: opts.tags ?? [],
-      reason: opts.reason ?? `${opts.fromBot} proposed global memory`,
-      status: "pending",
-      reviewedBy: null,
-      createdAt: Date.now(),
-      reviewedAt: null,
-    });
-    return { ok: true, id, deduplicated: false, message: `Submitted proposal (${id}) for approval.` };
+    if (!res.ok) return { ok: false, message: res.reason || "Failed to submit proposal" };
+    return {
+      ok: true,
+      id: res.proposal?.id,
+      deduplicated: res.deduplicated,
+      message: res.deduplicated
+        ? `Proposal already pending (${res.proposal?.id}).`
+        : `Submitted global memory proposal (${res.proposal?.id}) for Chief/Owner approval.`,
+    };
   }
 
   async reviewProposal(
@@ -399,81 +522,99 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     decision: "approve" | "reject",
     reviewer: string,
     reason?: string,
+    chiefAuthority?: ChiefAuthoritySnapshot,
   ): Promise<{ ok: boolean; reason?: string }> {
-    if (this.ctx.federation?.hasControlPlane()) {
-      const res = await this.ctx.federation.reviewControlPlaneProposal(id, decision, reviewer, reason);
+    if (!this.ctx.federation?.hasControlPlane()) {
+      return { ok: false, reason: "Control Plane unavailable; global memory proposals can only be reviewed on the Control Plane." };
+    }
+    try {
+      const res = await this.ctx.federation.reviewControlPlaneProposal(
+        id,
+        decision,
+        reviewer,
+        reason,
+        chiefAuthority,
+      );
       return { ok: res.ok, reason: res.reason };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
-    const prop = this.localProposals.find((p) => p.id === id && p.status === "pending");
-    if (!prop) return { ok: false, reason: `Proposal "${id}" not found` };
-    if (decision === "reject") {
-      prop.status = "rejected";
-      prop.reviewedBy = reviewer;
-      prop.reviewedAt = Date.now();
-      return { ok: true };
-    }
-    const scope: MemoryScope = "team";
-    if (prop.action === "forget") {
-      await this.store.forget({
-        scope,
-        query: prop.matchText || prop.text,
-        topic: prop.topic || undefined,
-        actor: reviewer,
-      });
-    } else {
-      await this.store.remember({
-        scope,
-        topic: prop.topic || undefined,
-        tags: prop.tags,
-        text: prop.text,
-        source: "proposal",
-        actor: reviewer,
-      });
-    }
-    this.index.syncFromMarkdown(this.store, { recordDeltas: true });
-    prop.status = "approved";
-    prop.reviewedBy = reviewer;
-    prop.reviewedAt = Date.now();
-    return { ok: true };
   }
 
   async forgetEntry(opts: {
-    scope: MemoryScope;
+    scope: string;
     targetId?: string;
     remoteBotAddress?: string;
     match: string;
     topic?: string;
     actor: string;
+    chiefAuthority?: ChiefAuthoritySnapshot;
   }): Promise<{ ok: boolean; removed: number; reason?: string }> {
-    if (opts.remoteBotAddress && this.ctx.federation) {
-      const res = await this.ctx.federation.proxyRemoteBotMemory(opts.remoteBotAddress, "mutate", {
-        action: "forget",
-        match: opts.match,
-        topic: opts.topic,
-        actor: opts.actor,
-      });
-      return { ok: Boolean(res.ok), removed: Number(res.removed ?? 0) };
+    let scope: MemoryScope;
+    try {
+      scope = assertMemoryScope(opts.scope);
+    } catch (err) {
+      return { ok: false, removed: 0, reason: err instanceof Error ? err.message : String(err) };
     }
-    const globalScope = toGlobalScopeName(opts.scope);
-    if (globalScope && this.ctx.federation?.hasControlPlane()) {
-      const res = await this.ctx.federation.mutateControlPlaneMemory({
-        action: "forget",
-        scope: globalScope,
-        id: opts.match,
-        match: opts.match,
-        actor: opts.actor,
-      });
-      return { ok: res.ok, removed: res.changes ?? 0, reason: res.reason };
+    if (opts.remoteBotAddress) {
+      if (scope !== "bot") {
+        return { ok: false, removed: 0, reason: "Remote bot memory only supports the bot scope." };
+      }
+      if (!this.ctx.federation) {
+        return { ok: false, removed: 0, reason: "Federation unavailable for remote bot memory." };
+      }
+      if (!this.ctx.federation.hasControlPlane()) {
+        return { ok: false, removed: 0, reason: "Control Plane unavailable for remote bot memory." };
+      }
+      try {
+        const res = await this.ctx.federation.proxyRemoteBotMemory(
+          opts.remoteBotAddress,
+          "mutate",
+          {
+            action: "forget",
+            match: opts.match,
+            topic: opts.topic,
+            actor: opts.actor,
+          },
+          opts.chiefAuthority,
+        );
+        if (res.ok !== true) {
+          return { ok: false, removed: 0, reason: String(res.reason ?? res.error ?? "Remote bot memory mutation failed") };
+        }
+        return { ok: true, removed: Number(res.removed ?? 0) };
+      } catch (err) {
+        return { ok: false, removed: 0, reason: err instanceof Error ? err.message : String(err) };
+      }
     }
-    const targetId = opts.scope === "user" ? "owner" : opts.targetId;
-    // Try forgetting across resident + all topics if topic not specified
+    const globalScope = toGlobalScopeName(scope);
+    if (globalScope) {
+      if (!this.ctx.federation?.hasControlPlane()) {
+        return { ok: false, removed: 0, reason: "Global memory is owned by the Control Plane and unavailable offline." };
+      }
+      try {
+        const res = await this.ctx.federation.mutateControlPlaneMemory(
+          {
+            action: "forget",
+            scope: globalScope,
+            id: opts.match,
+            match: opts.match,
+            actor: opts.actor,
+          },
+          opts.chiefAuthority,
+        );
+        return { ok: res.ok, removed: res.changes ?? 0, reason: res.reason };
+      } catch (err) {
+        return { ok: false, removed: 0, reason: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    const targetId = opts.targetId;
     let totalRemoved = 0;
     const topicsToTry: Array<string | undefined> = opts.topic
       ? [opts.topic]
-      : [undefined, ...this.store.readScope(opts.scope, targetId).topics];
+      : [undefined, ...this.store.readScope(scope, targetId).topics];
     for (const tp of topicsToTry) {
       const res = await this.store.forget({
-        scope: opts.scope,
+        scope,
         targetId,
         topic: tp,
         query: opts.match,
@@ -487,27 +628,44 @@ export class MemoryService extends Service<MemoryServiceConfig> {
   }
 
   async pinEntry(opts: {
-    scope: MemoryScope;
+    scope: string;
     targetId?: string;
     match: string;
     pinned: boolean;
     actor: string;
+    chiefAuthority?: ChiefAuthoritySnapshot;
   }): Promise<{ ok: boolean; reason?: string }> {
-    const globalScope = toGlobalScopeName(opts.scope);
-    if (globalScope && this.ctx.federation?.hasControlPlane()) {
-      const res = await this.ctx.federation.mutateControlPlaneMemory({
-        action: "pin",
-        scope: globalScope,
-        id: opts.match,
-        match: opts.match,
-        pinned: opts.pinned,
-        actor: opts.actor,
-      });
-      return { ok: res.ok, reason: res.reason };
+    let scope: MemoryScope;
+    try {
+      scope = assertMemoryScope(opts.scope);
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+    const globalScope = toGlobalScopeName(scope);
+    if (globalScope) {
+      if (!this.ctx.federation?.hasControlPlane()) {
+        return { ok: false, reason: "Global memory is owned by the Control Plane and unavailable offline." };
+      }
+      try {
+        const res = await this.ctx.federation.mutateControlPlaneMemory(
+          {
+            action: "pin",
+            scope: globalScope,
+            id: opts.match,
+            match: opts.match,
+            pinned: opts.pinned,
+            actor: opts.actor,
+          },
+          opts.chiefAuthority,
+        );
+        return { ok: res.ok, reason: res.reason };
+      } catch (err) {
+        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      }
     }
     const res = await this.store.setEntryPin({
-      scope: opts.scope,
-      targetId: opts.scope === "user" ? "owner" : opts.targetId,
+      scope,
+      targetId: opts.targetId,
       match: opts.match,
       pinned: opts.pinned,
       actor: opts.actor,
@@ -522,9 +680,10 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     to: "own" | "global";
     match: string;
     actor: string;
+    chiefAuthority?: ChiefAuthoritySnapshot;
   }): Promise<{ ok: boolean; reason?: string }> {
     const toInternal = (s: "own" | "global"): { scope: MemoryScope; targetId?: string } =>
-      s === "global" ? { scope: "team" } : { scope: "bot", targetId: opts.botId };
+      s === "global" ? { scope: "global" } : { scope: "bot", targetId: opts.botId };
     const src = toInternal(opts.from);
     const dst = toInternal(opts.to);
     const structured = this.store.listScopeStructured(src.scope, src.targetId);
@@ -549,6 +708,7 @@ export class MemoryService extends Service<MemoryServiceConfig> {
       until: hit.until ?? undefined,
       source: "move",
       actor: opts.actor,
+      chiefAuthority: opts.chiefAuthority,
     });
     if (!addRes.ok) return { ok: false, reason: addRes.message };
 
@@ -558,25 +718,52 @@ export class MemoryService extends Service<MemoryServiceConfig> {
       match: hit.id || hit.text,
       topic: hit.topic || undefined,
       actor: opts.actor,
+      chiefAuthority: opts.chiefAuthority,
     });
     return { ok: true };
   }
 
-  async runTidy(opts: { botId: string; scope?: string; actor: string }): Promise<{ ok: boolean; changes: number; note: string }> {
+  async runTidy(opts: {
+    botId: string;
+    scope?: string;
+    actor: string;
+    chiefAuthority?: ChiefAuthoritySnapshot;
+  }): Promise<{ ok: boolean; changes: number; note: string }> {
     let changes = 0;
     const now = Date.now();
-    // 1. Tidy L1 global memory on Control Plane (expired TTL + duplicates)
-    if (this.ctx.federation?.hasControlPlane() && (!opts.scope || opts.scope === "global")) {
-      const res = await this.ctx.federation.mutateControlPlaneMemory({
-        action: "tidy",
-        scope: "global",
-        actor: opts.actor,
-      });
-      if (res.ok && res.changes) changes += res.changes;
+    let requestedScope: MemoryScope | undefined;
+    if (opts.scope !== undefined) {
+      try {
+        requestedScope = assertMemoryScope(opts.scope);
+      } catch (err) {
+        return { ok: false, changes: 0, note: err instanceof Error ? err.message : String(err) };
+      }
+      if (requestedScope === "channel") {
+        return { ok: false, changes: 0, note: "Channel memory tidy is not supported here." };
+      }
     }
-
-    // 2. Tidy local bot memory (expired until + exact duplicates)
-    if (!opts.scope || opts.scope === "own" || opts.scope === "bot") {
+    if (requestedScope === "global" && !this.ctx.federation?.hasControlPlane()) {
+      return { ok: false, changes: 0, note: "Global memory is owned by the Control Plane and unavailable offline." };
+    }
+    if (this.ctx.federation?.hasControlPlane() && (!requestedScope || requestedScope === "global")) {
+      try {
+        const res = await this.ctx.federation.mutateControlPlaneMemory(
+          {
+            action: "tidy",
+            scope: "global",
+            actor: opts.actor,
+          },
+          opts.chiefAuthority,
+        );
+        if (res.ok && res.changes) changes += res.changes;
+        if (!res.ok) {
+          return { ok: false, changes, note: res.reason || "Failed to tidy global memory" };
+        }
+      } catch (err) {
+        return { ok: false, changes, note: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (!requestedScope || requestedScope === "bot") {
       const structured = this.store.listScopeStructured("bot", opts.botId);
       const seen = new Set<string>();
       const all = [...structured.resident, ...structured.topics.flatMap((tp) => tp.entries)];
@@ -661,7 +848,7 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     }
     this.index.syncFromMarkdown(this.store, { recordDeltas: false });
     const own = this.store.listScopeStructured("bot", botId);
-    const global = this.store.listScopeStructured("team");
+    const global = this.store.listScopeStructured("global");
 
     const proposals = this.getPendingProposals().map((p) => ({
       id: p.id,
@@ -737,13 +924,16 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     roomId?: string;
     isGroup: boolean;
   }): string {
-    this.index.markSessionCursor(opts.sessionId);
-    return this.store.renderFrozenPromptSection({
-      sessionId: opts.sessionId,
+    const visibility = {
       botId: opts.botId,
-      userId: undefined,
+      userId: opts.isGroup ? undefined : opts.userId,
       roomId: opts.isGroup ? opts.roomId : undefined,
       isGroup: opts.isGroup,
+    };
+    this.index.markSessionCursor(opts.sessionId, undefined, resolveMemorySubjectKey(visibility));
+    return this.store.renderFrozenPromptSection({
+      sessionId: opts.sessionId,
+      ...visibility,
     });
   }
 
@@ -757,23 +947,25 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     userId?: string;
     roomId?: string;
     isGroup: boolean;
-  }): { content: string; versionSeq: number } {
-    const versionSeq = this.index.currentVersionSeq();
-    const content = this.store.renderPromptSection({
+  }): { content: string; versionSeq: number; subjectKey: string } {
+    const visibility = {
       botId: opts.botId,
-      userId: undefined,
+      userId: opts.isGroup ? undefined : opts.userId,
       roomId: opts.isGroup ? opts.roomId : undefined,
       isGroup: opts.isGroup,
-    });
-    return { content, versionSeq };
+    };
+    const versionSeq = this.index.currentVersionSeq();
+    const content = this.store.renderPromptSection(visibility);
+    return { content, versionSeq, subjectKey: resolveMemorySubjectKey(visibility) };
   }
 
   bindFrozenSnapshot(
     sessionId: string,
-    snapshot: { content: string; versionSeq: number },
+    snapshot: { content: string; versionSeq: number; subjectKey: string },
   ): void {
-    this.index.markSessionCursor(sessionId, snapshot.versionSeq);
-    this.store.cacheSessionSnapshot(sessionId, snapshot.content);
+    if (!snapshot.subjectKey) throw new Error("Missing memory visibility subject key");
+    this.index.markSessionCursor(sessionId, snapshot.versionSeq, snapshot.subjectKey);
+    this.store.cacheSessionSnapshot(sessionId, snapshot.content, snapshot.subjectKey);
   }
 
   clearSnapshot(sessionId: string): void {
@@ -791,18 +983,22 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     isGroup: boolean;
   }): string | null {
     const deltas = this.index.consumeSessionDeltas({
-      ...opts,
-      userId: opts.isGroup ? undefined : "owner",
+      sessionId: opts.sessionId,
+      botId: opts.botId,
+      userId: opts.isGroup ? undefined : opts.userId,
+      roomId: opts.isGroup ? opts.roomId : undefined,
+      isGroup: opts.isGroup,
     });
     if (deltas.length === 0) return null;
     const lines = [
       "<memory_delta>",
       "Memory updates since this conversation part started:",
       ...deltas.map((d) => {
-        const label = d.scope === "team" || d.scope === "user" ? "global" : d.scope === "room" ? "channel" : "bot";
+        const label = d.scope;
+        const tag = d.targetId && label !== "global" ? label + ":" + d.targetId : label;
         return d.action === "upsert"
-          ? `+ [${label}${d.targetId && label === "bot" ? `:${d.targetId}` : ""}] ${d.text}`
-          : `- [${label}${d.targetId && label === "bot" ? `:${d.targetId}` : ""}] (removed) ${d.text}`;
+          ? "+ [" + tag + "] " + d.text
+          : "- [" + tag + "] (removed) " + d.text;
       }),
       "</memory_delta>",
     ];
@@ -826,8 +1022,8 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     const hits = this.index.searchBm25({
       query: clean,
       botId: opts.botId,
-      userId: opts.isGroup ? undefined : "owner",
-      roomId: opts.roomId,
+      userId: opts.isGroup ? undefined : opts.userId,
+      roomId: opts.isGroup ? opts.roomId : undefined,
       isGroup: opts.isGroup,
       topicsOnly: true,
       sessionId: opts.sessionId,
@@ -841,14 +1037,13 @@ export class MemoryService extends Service<MemoryServiceConfig> {
       "<memory_recall>",
       "Relevant topic memories auto-recalled for this turn:",
       ...hits.map((h) => {
-        const scopeLabel = h.scope === "team" || h.scope === "user" ? "global" : h.scope === "room" ? "channel" : "bot";
-        return `- [${scopeLabel}/${h.topic}] ${h.text}`;
+        return "- [" + h.scope + "/" + h.topic + "] " + h.text;
       }),
       "</memory_recall>",
     ].join("\n");
   }
 
-  // ── Idle Automatic Memory Review (Local topics direct; L1 owner/fleet via Proposals) ──
+  // ── Idle Automatic Memory Review (Local topics direct; global via Proposals) ──
 
   scheduleIdleReview(opts: {
     lifelineKey: string;
@@ -893,18 +1088,25 @@ export class MemoryService extends Service<MemoryServiceConfig> {
   inspectMemory(opts?: {
     botId?: string;
     roomId?: string;
-    scopeFilter?: MemoryScope;
+    scopeFilter?: string;
     includeAll?: boolean;
     limit?: number;
   }) {
     this.index.syncFromMarkdown(this.store, { recordDeltas: false });
+    const filter = {
+      botId: opts?.botId,
+      roomId: opts?.roomId,
+      scopeFilter: opts?.scopeFilter,
+      includeAll: opts?.includeAll,
+    };
+    const entries = this.index.listActiveEntries(opts);
     return {
       memoryDir: this.store.rootDir,
       indexDbPath: this.index.dbPath,
       memoryRev: this.memoryRev,
-      stats: this.index.getStats(),
-      entries: this.index.listActiveEntries(opts),
-      retired: this.index.listRetired(5),
+      stats: this.index.getStats(filter),
+      entries,
+      retired: this.index.listRetired(5, filter),
       proposals: this.getPendingProposals(),
     };
   }

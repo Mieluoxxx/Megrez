@@ -60,8 +60,6 @@ export interface PersistedBotVoiceOverride {
   speed?: number;
   volume?: number;
   mode?: FishVoiceMode;
-  /** @deprecated Migrated seamlessly to `mode: "always" | "smart"` */
-  autoVoice?: boolean;
 }
 
 export interface FishTtsPersistedState {

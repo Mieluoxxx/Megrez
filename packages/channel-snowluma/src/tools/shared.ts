@@ -156,8 +156,18 @@ export function createSnowLumaToolDeps(
   return {
     ctx,
     pickBot: (selfId?: unknown): SnowLumaBot => {
-      const bot = getBot(optionalStr(selfId));
-      if (!bot) throw new Error("No active SnowLuma QQ account connected.");
+      const requested = optionalStr(selfId);
+      const bot = getBot(requested);
+      if (!bot) {
+        throw new Error(
+          requested
+            ? `SnowLuma QQ account ${requested} is not connected.`
+            : "No active SnowLuma QQ account connected.",
+        );
+      }
+      if (!bot.isConnected) {
+        throw new Error(`SnowLuma QQ account ${bot.selfId || requested || "unknown"} is offline.`);
+      }
       return bot;
     },
     resolveGroupId: (raw, tctx) => {

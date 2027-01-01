@@ -11,7 +11,7 @@ import type { LifelineTriggerSource } from "./session-hooks.js";
 
 const logger = new Logger("megrez:inbox");
 
-export type InboxStatus = "pending" | "claimed" | "done" | "failed";
+export type InboxStatus = "pending" | "claimed" | "done" | "failed" | "unknown";
 
 export interface InboxEventRecord {
   seq: number;
@@ -24,6 +24,7 @@ export interface InboxEventRecord {
   attempts: number;
   availableAt: number;
   leaseUntil: number | null;
+  startedAt: number | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -48,11 +49,75 @@ export interface InboxServiceConfig {
 
 export type InboxHandler = (
   batch: InboxEventRecord[],
-) => Promise<{ ok: boolean; error?: string; rateLimited?: boolean }>;
+) => Promise<{
+  ok: boolean;
+  error?: string;
+  rateLimited?: boolean;
+  sideEffects?: "none" | "produced" | "unknown";
+}>;
 
 const DEFAULT_COALESCE_WINDOW_MS = 1_200;
 const DEFAULT_LEASE_MS = 180_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
+const VALID_ORIGINS: ReadonlySet<string> = new Set([
+  "user",
+  "schedule",
+  "peer",
+  "room",
+  "system",
+  "verify",
+]);
+
+function normalizeInboxPayload(
+  raw: unknown,
+  origin?: LifelineTriggerSource,
+): Record<string, unknown> {
+  const payload =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? { ...(raw as Record<string, unknown>) }
+      : {};
+  payload.isOwner =
+    origin === undefined ? payload.isOwner === true : origin === "user" && payload.isOwner === true;
+  return payload;
+}
+
+function normalizeInboxOrigin(raw: unknown): LifelineTriggerSource | null {
+  return typeof raw === "string" && VALID_ORIGINS.has(raw)
+    ? (raw as LifelineTriggerSource)
+    : null;
+}
+
+function normalizeBatchMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeBatchMetadata);
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = normalizeBatchMetadata(record[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function inboxBatchKey(record: InboxEventRecord): string {
+  const metadata: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record.payload)) {
+    if (key === "input") continue;
+    metadata[key] = value;
+  }
+  return JSON.stringify([
+    record.botId,
+    record.sessionKey,
+    record.origin,
+    normalizeBatchMetadata(metadata),
+  ]);
+}
+
+function errorHasNoSideEffects(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { sideEffects?: unknown }).sideEffects === "none";
+}
 
 function toOptString(v: unknown): string | null {
   if (typeof v !== "string") return null;
@@ -105,6 +170,7 @@ export class InboxStore {
         attempts INTEGER NOT NULL DEFAULT 0,
         available_at INTEGER NOT NULL,
         lease_until INTEGER,
+        started_at INTEGER,
         error TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -115,6 +181,12 @@ export class InboxStore {
       CREATE INDEX IF NOT EXISTS idx_inbox_lease
         ON inbox_events(status, lease_until);
     `);
+    const cols = this.db
+      .prepare("PRAGMA table_info(inbox_events)")
+      .all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === "started_at")) {
+      this.db.exec("ALTER TABLE inbox_events ADD COLUMN started_at INTEGER;");
+    }
   }
 
   close(): void {
@@ -130,7 +202,10 @@ export class InboxStore {
   private hydrate(row: Record<string, unknown>): InboxEventRecord {
     const statusRaw = String(row.status || "pending");
     const status: InboxStatus =
-      statusRaw === "claimed" || statusRaw === "done" || statusRaw === "failed"
+      statusRaw === "claimed" ||
+      statusRaw === "done" ||
+      statusRaw === "failed" ||
+      statusRaw === "unknown"
         ? statusRaw
         : "pending";
     const originRaw = String(row.origin || "user");
@@ -157,11 +232,12 @@ export class InboxStore {
       sessionKey: String(row.session_key),
       origin,
       botId: String(row.bot_id),
-      payload,
+      payload: normalizeInboxPayload(payload, origin),
       status,
       attempts: Number(row.attempts ?? 0),
       availableAt: Number(row.available_at ?? 0),
       leaseUntil: toOptNumber(row.lease_until),
+      startedAt: toOptNumber(row.started_at),
       error: toOptString(row.error),
       createdAt: Number(row.created_at ?? 0),
       updatedAt: Number(row.updated_at ?? 0),
@@ -172,6 +248,13 @@ export class InboxStore {
     input: EnqueueInboxInput,
     now = Date.now(),
   ): { record: InboxEventRecord; deduplicated: boolean } {
+    const sessionKey = toOptString(input.sessionKey);
+    if (!sessionKey) throw new Error("Inbox event requires sessionKey");
+    const botId = toOptString(input.botId);
+    if (!botId) throw new Error("Inbox event requires botId");
+    const origin = normalizeInboxOrigin(input.origin);
+    if (!origin) throw new Error(`Invalid inbox origin: ${String(input.origin)}`);
+    const payload = normalizeInboxPayload(input.payload, origin);
     const key = input.idempotencyKey?.trim() || null;
     if (key) {
       const existing = this.db
@@ -191,10 +274,10 @@ export class InboxStore {
       )
       .run(
         key,
-        input.sessionKey.trim(),
-        input.origin,
-        input.botId.trim(),
-        JSON.stringify(input.payload ?? {}),
+        sessionKey,
+        origin,
+        botId,
+        JSON.stringify(payload),
         availableAt,
         now,
         now,
@@ -206,23 +289,42 @@ export class InboxStore {
     return { record: this.hydrate(row), deduplicated: false };
   }
 
-  recoverExpiredLeases(now = Date.now(), forceAllClaimed = false): number {
-    const res = forceAllClaimed
-      ? this.db
-          .prepare(
-            `UPDATE inbox_events
-             SET status = 'pending', lease_until = NULL, available_at = ?, updated_at = ?
-             WHERE status = 'claimed'`,
-          )
-          .run(now, now)
-      : this.db
-          .prepare(
-            `UPDATE inbox_events
-             SET status = 'pending', lease_until = NULL, available_at = ?, updated_at = ?
-             WHERE status = 'claimed' AND lease_until IS NOT NULL AND lease_until <= ?`,
-          )
-          .run(now, now, now);
-    return Number(res.changes ?? 0);
+  recoverExpiredLeases(
+    now = Date.now(),
+    forceAllClaimed = false,
+    _maxAttempts?: number,
+  ): number {
+    const scope = forceAllClaimed
+      ? ""
+      : " AND lease_until IS NOT NULL AND lease_until <= ?";
+    const scopeParams = forceAllClaimed ? [] : [now];
+    let changed = 0;
+    const requeue = this.db
+      .prepare(
+        `UPDATE inbox_events
+         SET status = 'pending', lease_until = NULL, started_at = NULL,
+             attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+             available_at = ?, updated_at = ?
+         WHERE status = 'claimed' AND started_at IS NULL${scope}`,
+      )
+      .run(now, now, ...scopeParams);
+    changed += Number(requeue.changes ?? 0);
+    const unknown = this.db
+      .prepare(
+        `UPDATE inbox_events
+         SET status = 'unknown', lease_until = NULL,
+             error = COALESCE(error, ?), updated_at = ?
+         WHERE status = 'claimed' AND started_at IS NOT NULL${scope}`,
+      )
+      .run(
+        forceAllClaimed
+          ? "Process stopped while executing; result unknown"
+          : "Lease expired while executing; result unknown",
+        now,
+        ...scopeParams,
+      );
+    changed += Number(unknown.changes ?? 0);
+    return changed;
   }
 
   listPendingSessionKeys(now = Date.now()): string[] {
@@ -273,11 +375,11 @@ export class InboxStore {
     const first = hydrated[0]!;
     const batch: InboxEventRecord[] = [first];
 
-    // Coalesce consecutive non-human items (peer/team/system/schedule) ready at the same moment.
     if (first.origin !== "user") {
+      const key = inboxBatchKey(first);
       for (let i = 1; i < hydrated.length; i++) {
         const next = hydrated[i]!;
-        if (next.origin === "user") break;
+        if (next.origin === "user" || inboxBatchKey(next) !== key) break;
         batch.push(next);
       }
     }
@@ -285,26 +387,75 @@ export class InboxStore {
     const leaseUntil = now + leaseMs;
     const stmt = this.db.prepare(
       `UPDATE inbox_events
-       SET status = 'claimed', attempts = attempts + 1, lease_until = ?, updated_at = ?
-       WHERE seq = ?`,
+       SET status = 'claimed', attempts = attempts + 1, lease_until = ?, started_at = NULL, updated_at = ?
+       WHERE seq = ? AND status = 'pending'`,
     );
-    for (const item of batch) {
-      stmt.run(leaseUntil, now, item.seq);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const item of batch) {
+        const res = stmt.run(leaseUntil, now, item.seq);
+        if (Number(res.changes ?? 0) !== 1) {
+          throw new Error(`Inbox event ${item.seq} is no longer pending`);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {}
+      throw err;
     }
     return batch.map((item) => ({
       ...item,
       status: "claimed",
       attempts: item.attempts + 1,
       leaseUntil,
+      startedAt: null,
       updatedAt: now,
     }));
+  }
+
+  markStarted(seqs: readonly number[], now = Date.now()): boolean {
+    if (seqs.length === 0) return true;
+    const stmt = this.db.prepare(
+      `UPDATE inbox_events
+       SET started_at = ?, updated_at = ?
+       WHERE seq = ? AND status = 'claimed' AND started_at IS NULL`,
+    );
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const seq of seqs) {
+        const res = stmt.run(now, now, seq);
+        if (Number(res.changes ?? 0) !== 1) {
+          this.db.exec("ROLLBACK");
+          return false;
+        }
+      }
+      this.db.exec("COMMIT");
+      return true;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {}
+      throw err;
+    }
+  }
+
+  renewLeases(seqs: readonly number[], leaseUntil: number, now = Date.now()): void {
+    if (seqs.length === 0) return;
+    const stmt = this.db.prepare(
+      `UPDATE inbox_events
+       SET lease_until = ?, updated_at = ?
+       WHERE seq = ? AND status = 'claimed'`,
+    );
+    for (const seq of seqs) stmt.run(leaseUntil, now, seq);
   }
 
   markDone(seqs: readonly number[], now = Date.now()): void {
     const stmt = this.db.prepare(
       `UPDATE inbox_events
        SET status = 'done', lease_until = NULL, error = NULL, updated_at = ?
-       WHERE seq = ?`,
+       WHERE seq = ? AND status = 'claimed'`,
     );
     for (const seq of seqs) stmt.run(now, seq);
   }
@@ -317,13 +468,15 @@ export class InboxStore {
     const getStmt = this.db.prepare("SELECT attempts FROM inbox_events WHERE seq = ?");
     const retryStmt = this.db.prepare(
       `UPDATE inbox_events
-       SET status = 'pending', lease_until = NULL, available_at = ?, error = ?, updated_at = ?
-       WHERE seq = ?`,
+       SET status = 'pending', lease_until = NULL, started_at = NULL,
+           available_at = ?, error = ?, updated_at = ?
+       WHERE seq = ? AND status = 'claimed'`,
     );
     const failStmt = this.db.prepare(
       `UPDATE inbox_events
-       SET status = 'failed', lease_until = NULL, error = ?, updated_at = ?
-       WHERE seq = ?`,
+       SET status = 'failed', lease_until = NULL, started_at = NULL,
+           error = ?, updated_at = ?
+       WHERE seq = ? AND status = 'claimed'`,
     );
     const errText = opts.error.slice(0, 1_000);
     for (const seq of seqs) {
@@ -335,6 +488,16 @@ export class InboxStore {
         failStmt.run(errText, now, seq);
       }
     }
+  }
+
+  markUnknown(seqs: readonly number[], error: string, now = Date.now()): void {
+    const stmt = this.db.prepare(
+      `UPDATE inbox_events
+       SET status = 'unknown', lease_until = NULL, error = ?, updated_at = ?
+       WHERE seq = ? AND status = 'claimed'`,
+    );
+    const errText = error.slice(0, 1_000);
+    for (const seq of seqs) stmt.run(errText, now, seq);
   }
 
   list(opts?: {
@@ -394,6 +557,8 @@ export class InboxService extends Service<InboxServiceConfig> {
   private readonly nowFn: () => number;
   private readonly cooldownUntilBySession = new Map<string, number>();
   private readonly activeDispatchSessions = new Set<string>();
+  private readonly activeBatches = new Set<Promise<void>>();
+  private readonly activeLeases = new Map<string, number[]>();
   private handler: InboxHandler | null = null;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -420,36 +585,59 @@ export class InboxService extends Service<InboxServiceConfig> {
   }
 
   protected async start(): Promise<void> {
-    const recovered = this.store.recoverExpiredLeases(this.nowFn(), true);
+    const recovered = this.store.recoverExpiredLeases(
+      this.nowFn(),
+      true,
+      this.maxAttempts,
+    );
     if (recovered > 0) {
       logger.warn(`Recovered ${recovered} unfinished inbox event(s) after restart`);
     }
     this.running = true;
     this.timer = setInterval(() => {
-      this.store.recoverExpiredLeases(this.nowFn(), false);
+      const now = this.nowFn();
+      for (const seqs of this.activeLeases.values()) {
+        this.store.renewLeases(seqs, now + this.leaseMs, now);
+      }
+      this.store.recoverExpiredLeases(now, false, this.maxAttempts);
       void this.pump();
     }, 1_000);
     this.timer.unref?.();
     logger.info("InboxService ready (persistent queue + zero-LLM gate)");
   }
 
-  protected stop(): void {
+  protected async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    await Promise.allSettled(Array.from(this.activeBatches));
     this.store.close();
   }
 
   enqueue(input: EnqueueInboxInput): { record: InboxEventRecord; deduplicated: boolean } {
+    const botId = typeof input.botId === "string" ? input.botId.trim() : "";
+    if (!botId) throw new Error("Inbox event requires botId");
+    const bot = this.ctx.team?.getBot(botId);
+    if (!bot) throw new Error(`Inbox target bot "${botId}" not found`);
+    const botUuid = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+    if (!botUuid) {
+      throw new Error(`Inbox target bot "${botId}" has no registered UUID`);
+    }
+    const rawPayload =
+      input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
+        ? input.payload
+        : {};
+    const payload: Record<string, unknown> = { ...rawPayload, botUuid };
+    const boundInput: EnqueueInboxInput = { ...input, botId, payload };
     const delayMs =
-      input.delayMs !== undefined
-        ? input.delayMs
-        : input.origin === "user"
+      boundInput.delayMs !== undefined
+        ? boundInput.delayMs
+        : boundInput.origin === "user"
           ? 0
           : this.coalesceWindowMs;
-    const res = this.store.enqueue({ ...input, delayMs }, this.nowFn());
+    const res = this.store.enqueue({ ...boundInput, delayMs }, this.nowFn());
     if (!res.deduplicated && this.running && delayMs === 0) {
       void this.pump();
     }
@@ -462,12 +650,13 @@ export class InboxService extends Service<InboxServiceConfig> {
   }
 
   async pump(): Promise<number> {
-    if (!this.handler) return 0;
+    if (!this.handler || !this.running) return 0;
     const now = this.nowFn();
     const sessions = this.store.listPendingSessionKeys(now);
     let dispatched = 0;
 
     for (const sessionKey of sessions) {
+      if (!this.running) break;
       if (this.activeDispatchSessions.has(sessionKey)) continue;
       if (this.getCooldownRemainingMs(sessionKey) > 0) continue;
       if (this.ctx.lifeline?.isBusy(sessionKey)) continue;
@@ -480,7 +669,14 @@ export class InboxService extends Service<InboxServiceConfig> {
 
       dispatched += batch.length;
       this.activeDispatchSessions.add(sessionKey);
-      void this.runBatch(sessionKey, batch);
+      this.activeLeases.set(sessionKey, batch.map((item) => item.seq));
+      const task = this.runBatch(sessionKey, batch).catch((err) => {
+        logger.warn(`Inbox batch for ${sessionKey} failed: ${String(err)}`);
+      });
+      this.activeBatches.add(task);
+      void task.finally(() => {
+        this.activeBatches.delete(task);
+      });
     }
 
     return dispatched;
@@ -491,7 +687,13 @@ export class InboxService extends Service<InboxServiceConfig> {
     batch: InboxEventRecord[],
   ): Promise<void> {
     const seqs = batch.map((b) => b.seq);
+    let started = false;
     try {
+      if (!this.store.markStarted(seqs, this.nowFn())) {
+        logger.warn(`Inbox batch for ${sessionKey} lost its lease before start`);
+        return;
+      }
+      started = true;
       const outcome = await this.handler!(batch);
       if (outcome.ok) {
         this.cooldownUntilBySession.delete(sessionKey);
@@ -505,28 +707,62 @@ export class InboxService extends Service<InboxServiceConfig> {
         if (rateLimited) {
           this.cooldownUntilBySession.set(sessionKey, this.nowFn() + backoffMs);
         }
+        if (outcome.sideEffects === "none") {
+          this.store.requeueOrFail(seqs, {
+            error: outcome.error || "Turn failed",
+            maxAttempts: this.maxAttempts,
+            backoffMs,
+            now: this.nowFn(),
+          });
+        } else {
+          this.store.markUnknown(
+            seqs,
+            outcome.error
+              ? `Execution failed after start; result unknown: ${outcome.error}`
+              : "Execution failed after start; result unknown",
+            this.nowFn(),
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!started) {
+        const rateLimited = isRateLimitError(msg);
+        const backoffMs = rateLimited ? 30_000 : 10_000;
+        try {
+          this.store.requeueOrFail(seqs, {
+            error: msg,
+            maxAttempts: this.maxAttempts,
+            backoffMs,
+            now: this.nowFn(),
+          });
+        } catch (requeueErr) {
+          logger.warn(
+            `Failed to requeue unstarted inbox batch for ${sessionKey}: ${String(requeueErr)}`,
+          );
+        }
+      } else if (errorHasNoSideEffects(err)) {
+        const rateLimited = isRateLimitError(msg);
+        const backoffMs = rateLimited ? 30_000 : 10_000;
+        if (rateLimited) {
+          this.cooldownUntilBySession.set(sessionKey, this.nowFn() + backoffMs);
+        }
         this.store.requeueOrFail(seqs, {
-          error: outcome.error || "Turn failed",
+          error: msg,
           maxAttempts: this.maxAttempts,
           backoffMs,
           now: this.nowFn(),
         });
+      } else {
+        this.store.markUnknown(
+          seqs,
+          `Execution failed after start; result unknown: ${msg}`,
+          this.nowFn(),
+        );
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const rateLimited = isRateLimitError(msg);
-      const backoffMs = rateLimited ? 30_000 : 10_000;
-      if (rateLimited) {
-        this.cooldownUntilBySession.set(sessionKey, this.nowFn() + backoffMs);
-      }
-      this.store.requeueOrFail(seqs, {
-        error: msg,
-        maxAttempts: this.maxAttempts,
-        backoffMs,
-        now: this.nowFn(),
-      });
     } finally {
       this.activeDispatchSessions.delete(sessionKey);
+      this.activeLeases.delete(sessionKey);
     }
   }
 

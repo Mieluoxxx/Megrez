@@ -6,6 +6,7 @@ import {
   hostEngineStatus,
   loadMegrezConfig,
   resolveSessionsDirOption,
+  type MegrezConfig,
 } from "@megrez/core";
 import type { Context, Plugin } from "cordis";
 
@@ -16,6 +17,33 @@ interface GatewayCliFlags {
   toolsMode?: BridgeToolsMode;
   isolated?: boolean;
   mock: boolean;
+}
+
+const RETIRED_AGENT_FIELDS = [
+  "groupPolicy",
+  "groupContextBuffer",
+  "groupContextMaxMessages",
+  "rateLimitWindowSec",
+  "rateLimitMax",
+  "emptyMentionTimeoutSec",
+] as const;
+
+function assertNoRetiredAgentConfig(config: MegrezConfig): void {
+  const agent = config.agent as unknown as Record<string, unknown> | undefined;
+  if (!agent) return;
+  const found = RETIRED_AGENT_FIELDS.filter((key) => agent[key] !== undefined);
+  if (found.length > 0) {
+    throw new Error(
+      `Retired agent config field(s): ${found.join(", ")}. Configure channel policy on the channel instance instead.`,
+    );
+  }
+}
+
+function stripLegacyQqConfig(config: MegrezConfig): MegrezConfig {
+  if (!config.channels?.qq) return config;
+  const channels = { ...config.channels };
+  delete (channels as unknown as { qq?: unknown }).qq;
+  return { ...config, channels };
 }
 
 function splitCsv(raw?: string): string[] | undefined {
@@ -75,9 +103,10 @@ function parseArgs(argv: string[]): GatewayCliFlags {
 
 async function main(): Promise<void> {
   const flags = parseArgs(process.argv.slice(2));
-  const { config, workspace, loadedFiles, configDir } = await loadMegrezConfig(
-    flags.workspace,
-  );
+  const loaded = await loadMegrezConfig(flags.workspace);
+  const { workspace, loadedFiles, configDir } = loaded;
+  assertNoRetiredAgentConfig(loaded.config);
+  const config = stripLegacyQqConfig(loaded.config);
 
   const extraPlugins: Array<{
     plugin: Plugin.Object<Context, any>;
@@ -112,6 +141,7 @@ async function main(): Promise<void> {
           splitCsv(process.env.TELEGRAM_ALLOWED_CHATS) ?? tgCfg?.allowedChats,
         allowedUserIds:
           splitCsv(process.env.TELEGRAM_ALLOWED_USERS) ?? tgCfg?.allowedUsers,
+        defaultBot: (tgCfg as unknown as { defaultBot?: string } | undefined)?.defaultBot,
         groupPolicy: envGroupPolicy ?? tgCfg?.groupPolicy ?? "mention",
         streamEditIntervalMs: tgCfg?.streamEditIntervalMs,
         showToolStatus: tgCfg?.showToolStatus,

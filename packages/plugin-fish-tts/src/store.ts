@@ -27,7 +27,26 @@ export class FishTtsStateStore {
       const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<FishTtsPersistedState>;
       const bots =
         raw && raw.bots && typeof raw.bots === "object" ? raw.bots : {};
-      return { bots: { ...bots } };
+      const sanitized: Record<string, PersistedBotVoiceOverride> = {};
+      for (const [botId, value] of Object.entries(bots)) {
+        if (!value || typeof value !== "object") continue;
+        const src = value as Record<string, unknown>;
+        const next: PersistedBotVoiceOverride = {};
+        if (typeof src.referenceId === "string") next.referenceId = src.referenceId;
+        if (typeof src.label === "string") next.label = src.label;
+        if (typeof src.speed === "number") next.speed = src.speed;
+        if (typeof src.volume === "number") next.volume = src.volume;
+        if (
+          src.mode === "off" ||
+          src.mode === "manual" ||
+          src.mode === "smart" ||
+          src.mode === "always"
+        ) {
+          next.mode = src.mode;
+        }
+        sanitized[botId] = next;
+      }
+      return { bots: sanitized };
     } catch {
       return { bots: {} };
     }

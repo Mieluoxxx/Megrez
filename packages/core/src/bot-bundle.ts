@@ -1,6 +1,7 @@
 import {
   existsSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   rmSync,
   writeFileSync,
@@ -15,6 +16,7 @@ import {
 } from "./config.js";
 import {
   renderRoleSessionHook,
+  resolveDisplayedChief,
   type BotHookTier,
   type ResolveHookContext,
 } from "./hooks.js";
@@ -353,6 +355,12 @@ export function clearBotBundleCache(botId?: string): void {
   else bundleSignatureCache.clear();
 }
 
+export function removeBotBundle(botId: string): void {
+  if (!botId || botId === "." || botId === ".." || /[\\/]/.test(botId)) return;
+  bundleSignatureCache.delete(botId);
+  rmSync(resolveBotBundleDir(botId), { recursive: true, force: true });
+}
+
 /**
  * Materializes a bot's tier-scoped + plugin-contributed Session Hook and Skills bundle
  * under `~/.megrez/bots/<botId>/bundle/`, pruning any stale skills that no longer apply
@@ -368,7 +376,7 @@ export function materializeBotBundle(
   const roleHook = renderRoleSessionHook({ ...ctx, cwd });
   const tier = roleHook.tier;
   const address = `${ctx.botId}@${ctx.hostId}`;
-  const activeChief = ctx.activeButlerAddress || "chief@primary";
+  const activeChief = resolveDisplayedChief(ctx) ?? "vacant";
   const bundleDir = resolveBotBundleDir(ctx.botId);
   const skillsDir = path.join(bundleDir, "skills");
   const hookPath = path.join(bundleDir, "hook.md");
@@ -472,11 +480,31 @@ export function materializeBotBundle(
     activeChief,
     plugins: pluginIds,
     hookText: finalHookText,
-    skills: skillList.map((s) => `${s.name}@${s.source}:${s.body.length}`),
+    skills: skillList.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: s.source,
+      body: s.body,
+    })),
   });
 
   const cached = bundleSignatureCache.get(ctx.botId);
-  if (cached && cached.signature === signature && existsSync(cached.hookPath)) {
+  if (
+    cached &&
+    cached.signature === signature &&
+    existsSync(cached.hookPath) &&
+    readFileSync(cached.hookPath, "utf8") === `${finalHookText}\n` &&
+    skillList.every((s) => {
+      try {
+        return (
+          readFileSync(path.join(skillsDir, s.name, "SKILL.md"), "utf8") ===
+          s.body
+        );
+      } catch {
+        return false;
+      }
+    })
+  ) {
     return cached;
   }
 

@@ -9,13 +9,23 @@ export function apply(ctx: Context, config: TelegramChannelOptions): void {
   const bot = new MegrezTelegramBot(ctx, config);
   ctx.inject(["lifeline"], (lctx) => {
     const targetRef = (config.defaultBot ?? "").trim().toLowerCase();
+    const matchCandidates = (): string[] => {
+      if (targetRef) return [targetRef];
+      const def = lctx.get("team")?.getDefaultBot();
+      if (!def) return [];
+      return [def.id, def.name, ...(def.aliases ?? [])]
+        .filter(Boolean)
+        .map((v) => v.toLowerCase());
+    };
     lctx.lifeline.registerBotExtension(lctx, {
       id: "telegram-channel",
       match: (b: MegrezBotConfig) => {
-        if (!targetRef) return false;
-        if (b.id.toLowerCase() === targetRef) return true;
-        if (b.name.toLowerCase() === targetRef) return true;
-        return (b.aliases ?? []).some((a) => a.toLowerCase() === targetRef);
+        const candidates = matchCandidates();
+        if (candidates.length === 0) return false;
+        const names = [b.id, b.name, ...(b.aliases ?? [])]
+          .filter(Boolean)
+          .map((v) => v.toLowerCase());
+        return names.some((name) => candidates.includes(name));
       },
       replaceBaseHook: true,
       excludeBaseSkills: ["megrez-bot", "megrez-collab", "megrez-hc"],

@@ -349,9 +349,9 @@ export async function callGeminiWakeupDecision(opts: {
       instructions: wakeupInstructions,
       criteria: {
         should_reply:
-          "Directly calling or asking the bot to do/answer something ('小助手给我倒杯茶', '小助手查一下...'), asking a follow-up question ('那怎么弄', '3.x呢', '官方源查过吗'), correcting/criticizing the bot's reply ('不对吧', '这句话就不好', '笨死了'), or adding a substantive topic comment/banter that clearly invites a reply ('这些卖点我这都有').",
+          "Directly calling or asking the bot to do/answer something ('给我倒杯茶', '帮我查一下...'), asking a follow-up question ('那怎么弄', '3.x呢', '官方源查过吗'), correcting/criticizing the bot's reply ('不对吧', '这句话就不好', '笨死了'), or adding a substantive topic comment/banter that clearly invites a reply ('这些卖点我这都有').",
         ignore:
-          "Conversational closures, bare laughter, passive acknowledgements, or polite brush-offs that do NOT need a reply ('嗯嗯哈哈哈', '哈哈', '哈哈哈', '草', '笑死', '行吧', '好的', '收到', '懂了', '原来如此', '谢谢', '6', '确实', '嗯嗯'); third-person remarks or meta dev-tuning notes about the bot ('小助手是哪个模型', '得调', '我刚给小助手换了音色'); or chatting with other humans.",
+          "Conversational closures, bare laughter, passive acknowledgements, or polite brush-offs that do NOT need a reply ('嗯嗯哈哈哈', '哈哈', '哈哈哈', '草', '笑死', '行吧', '好的', '收到', '懂了', '原来如此', '谢谢', '6', '确实', '嗯嗯'); third-person remarks or meta dev-tuning notes about the bot ('这个 Bot 是哪个模型', '得调', '我刚给这个 Bot 换了音色'); or chatting with other humans.",
       },
     },
     expects_reply: {

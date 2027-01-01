@@ -8,6 +8,9 @@ export async function executeAgyTurn(
   cwd: string,
 ): Promise<TurnOutcome> {
   const { req, sessionId, partNumber, hookResult, model, origin } = turn;
+  if (!ctx.lifeline?.isActiveSessionBinding("agy", req.lifelineKey, sessionId, req.bot.id)) {
+    throw new Error(`Agy session binding is missing or does not match lifeline "${req.lifelineKey}"`);
+  }
   const recallQuery = unwrapSystemReminder(hookResult.input);
   const rendered = await ctx.agentPrompts.render("agy", sessionId);
   const notices = [

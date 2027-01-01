@@ -6,8 +6,10 @@ import { SessionPrompts } from "../lifeline/prompts.js";
 import { clampReasoningEffort } from "../mizar.js";
 import { subscribeMizar } from "./mizar-events.js";
 import { decideStewardAction, formatNativeSegmentNote } from "../steward.js";
-import { normalizeProviderModel } from "../team.js";
+import { canonicalModelSelection } from "../bot-config/values.js";
+import { clearBotBundleCache } from "../bot-bundle.js";
 import type { AgentEngine } from "./engine.js";
+import { authorizedToolNameSet } from "./tool-registry.js";
 
 const SECRET_ENV_KEY_RE =
   /(?:^|_)(?:TOKEN|API_KEY|SECRET|PASSWORD|ACCESS_KEY|PRIVATE_KEY)$/i;
@@ -37,9 +39,12 @@ export function mizarEngine(ctx: Context, config: LifelineServiceConfig): AgentE
       return (await decideStewardAction(ctx.mizar.client, opts)).action === "switch";
     },
     available: () => Boolean(ctx.mizar),
-    async listTools() {
+    async listTools(scope) {
       await ctx.mizar.ensureStarted();
-      return (await ctx.mizar.client.listTools()).tools;
+      const tools = (await ctx.mizar.client.listTools()).tools;
+      if (!scope || (!scope.delegationRole && scope.verifyMode !== true)) return tools;
+      const allowed = authorizedToolNameSet(scope, ctx.agentTools.definitions());
+      return tools.filter((tool) => allowed.has(tool.name));
     },
     async mcpStatus() {
       await ctx.mizar.ensureStarted();
@@ -54,12 +59,18 @@ export function mizarEngine(ctx: Context, config: LifelineServiceConfig): AgentE
       dynamicPrompt: true,
       nativeHandoff: true,
       idleUnload: true,
+      stewardSwitch: true,
+      toolDiscovery: true,
+      hostLlm: true,
+      externalMcp: true,
     }),
     resetMemory: (sid) => prompts.resetMemory(sid),
-    async open({ bot, lifelineKey, cwd, bundle }, { part, existing, handoff }) {
+    async open({ bot, lifelineKey, cwd, bundle, discovery }, { part, existing, handoff }) {
       if (ctx.mizar.isRunning === false) await ctx.mizar.ensureStarted();
+      clearBotBundleCache(bot.id);
       const extraDirs = [...new Set([...(bot.extraDirs ?? []), bundle().skillsDir].filter(Boolean))];
-      const options = { cwd, restrictToWorkspace: bot.restrictToWorkspace !== false, extraDirs };
+      const confined = Boolean(discovery.delegationRole) || discovery.verifyMode === true;
+      const options = { cwd, restrictToWorkspace: bot.restrictToWorkspace !== false || confined, extraDirs };
       const secretEnv = collectSecretEnv();
       const keys = Object.keys(secretEnv).sort();
       const signature = JSON.stringify([options, keys]);
@@ -82,7 +93,10 @@ export function mizarEngine(ctx: Context, config: LifelineServiceConfig): AgentE
       await ctx.mizar.client.unloadSession(sessionId);
     },
     async resolveModel(selection, effort) {
-      const normalized = normalizeProviderModel(selection.provider ?? config.defaultProvider, selection.model ?? config.defaultModel);
+      const normalized = canonicalModelSelection({
+        provider: selection.provider ?? config.defaultProvider,
+        model: selection.model ?? config.defaultModel,
+      });
       const requested = effort ?? config.defaultReasoningEffort;
       if (!requested) return normalized;
       const support = await ctx.mizar.resolveModelEfforts(normalized.provider, normalized.model);
@@ -93,7 +107,17 @@ export function mizarEngine(ctx: Context, config: LifelineServiceConfig): AgentE
       const pending: Array<{ input: string; images?: ImageAttachment[] }> = [];
       inputs.set(sessionId, pending);
       const sink = req.sink;
-      const effective = { ...turn, req: { ...req, sink: {
+      let scopedTurn = turn;
+      if (turn.toolScope.delegationRole || turn.toolScope.verifyMode === true) {
+        const listed = (await ctx.mizar.client.listTools()).tools;
+        const allowed = authorizedToolNameSet(turn.toolScope, ctx.agentTools.definitions());
+        const disabled = new Set(turn.toolScope.disabledTools);
+        for (const tool of listed) {
+          if (!allowed.has(tool.name)) disabled.add(tool.name);
+        }
+        scopedTurn = { ...turn, toolScope: { ...turn.toolScope, disabledTools: disabled } };
+      }
+      const effective = { ...scopedTurn, req: { ...req, sink: {
         ...sink,
         onSteerApplied(ev) {
           const index = pending.findIndex((item) => item.input === ev.text);
@@ -102,7 +126,7 @@ export function mizarEngine(ctx: Context, config: LifelineServiceConfig): AgentE
         },
       } } } satisfies typeof turn;
       try {
-        return await executeMizarTurn(ctx, effective, () => prompts.sync(ctx, turn, setup.bundle(), setup.cwd));
+        return await executeMizarTurn(ctx, effective, () => prompts.sync(ctx, effective, setup.bundle(), setup.cwd));
       } finally {
         inputs.delete(sessionId);
       }
@@ -122,13 +146,21 @@ export function mizarEngine(ctx: Context, config: LifelineServiceConfig): AgentE
       const pending = inputs.get(sessionId);
       const item = { input, images };
       pending?.push(item);
-      let accepted = false;
+      let rejected = false;
       try {
         const res = await ctx.mizar.client.steerTurn({ sessionId, input, metadata, ...(images?.length ? { images } : {}) });
-        accepted = res.accepted === true;
-        return accepted ? { accepted, messageId: res.messageId } : { accepted, reason: "rejected" };
+        if (res.accepted === true) {
+          return { accepted: true, ...(res.messageId ? { messageId: res.messageId } : {}) };
+        }
+        if (res.accepted === false) {
+          rejected = true;
+          return { accepted: false, reason: "rejected" };
+        }
+        return { accepted: false, reason: "injection_failed" };
+      } catch {
+        return { accepted: false, reason: "injection_failed" };
       } finally {
-        if (!accepted && pending) {
+        if (rejected && pending) {
           const index = pending.indexOf(item);
           if (index >= 0) pending.splice(index, 1);
         }

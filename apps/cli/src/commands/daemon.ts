@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { BridgeToolsMode } from "@mizar/sdk";
 import {
   resolveDefaultControlSocketPath,
+  resolveMegrezConfigDir,
   resolveMegrezHome,
 } from "@megrez/core";
 
@@ -22,10 +23,6 @@ steward:
   enabled: true
   checkRatio: 0.8
 
-agent:
-  groupPolicy: mention
-  # owners: ["your-qq-or-tg-user-id"]
-
 bots:
   - id: chief
     name: Chief
@@ -33,22 +30,12 @@ bots:
 
 # Built-in channels (optional)
 # channels:
-#   qq:
-#     url: ws://127.0.0.1:3001
-#     token: \${{ env.QQ_ONEBOT_TOKEN }}
-#     aliases: ["Chief", "Megrez"]
 #   telegram:
 #     token: \${{ env.TELEGRAM_BOT_TOKEN }}
 
-# Native Megrez/Cordis plugins (short name, @megrez/* package, or local path)
+# Native Megrez/Cordis plugins (@megrez/* package or local path)
 # plugins:
-#   obscura: {}
-#   x:
-#     cookies: \${{ env.X_AUTH_TOKEN }}
-#     whe_translate: true
-#     model: default
-#     detectXLinks: true
-#     useForward: false
+#   "@megrez/plugin-x": {}
 `;
 
 
@@ -111,14 +98,31 @@ export interface CliFlags {
 
 
 export async function runInit(): Promise<void> {
-  const home = resolveMegrezHome();
-  const target = path.join(home, "megrez.yml");
-  await mkdir(home, { recursive: true });
+  const configDir = resolveMegrezConfigDir();
+  const target = path.join(configDir, "megrez.yml");
+  await mkdir(configDir, { recursive: true });
   if (existsSync(target)) {
     console.log(`Config already exists: ${target}`);
     return;
   }
-  await writeFile(target, SAMPLE_YAML, { encoding: "utf8", mode: 0o600 });
+  try {
+    await writeFile(target, SAMPLE_YAML, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      err.code === "EEXIST"
+    ) {
+      console.log(`Config already exists: ${target}`);
+      return;
+    }
+    throw err;
+  }
   console.log(`Created ${target}`);
 }
 

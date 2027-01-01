@@ -1,5 +1,5 @@
 import type { Context } from 'cordis'
-import { Element as MsgElement, Schema, h, Logger } from '@megrez/core'
+import { accountRoomId, Element as MsgElement, Schema, h, Logger } from '@megrez/core'
 import type {
   Puppeteer as ObscuraPuppeteer,
   ObscuraPage,
@@ -39,13 +39,13 @@ export const Config = Schema.intersect([
   Schema.object({
     nativeGrokTranslate: Schema.boolean().default(true).description('优先使用 X 原生 Grok 翻译接口将外文推文翻译为中文（卡片与文本同步译文）'),
     translateLang: Schema.string().default('zh-cn').description('X 原生 Grok 翻译目标语言（默认 zh-cn）'),
-    whe_translate: Schema.boolean().default(false).description('是否启用兜底大模型翻译（通过 ChatLuna 调用，仅在无原生 Grok 译文时生效）')
+    whe_translate: Schema.boolean().default(false).description('是否启用兜底大模型翻译（通过当前 Mizar 活跃模型调用，仅在无原生 Grok 译文时生效）')
   }).description('翻译设置'),
 
   Schema.union([
     Schema.object({
       whe_translate: Schema.const(true).required(),
-      model: Schema.string().default('default').description('使用的大语言模型名称（默认走 Mizar 活跃模型，支持 provider/model）'),
+      model: Schema.string().default('').description('使用的大语言模型名称（留空使用 Mizar 活跃模型，支持 provider/model）'),
       prompt: Schema.string().role('textarea').default(DEFAULT_PROMPT).description('翻译使用的提示词，使用{text}表示需要翻译的文本'),
       translateRetries: Schema.number().min(1).default(3).description('翻译接口失败时的重试次数')
     }),
@@ -53,7 +53,7 @@ export const Config = Schema.intersect([
   ]),
 
   Schema.object({
-    handoffToAgent: Schema.boolean().default(false).description('抓取并发送推文原文/截图后，是否将推文内容交给当前 Megrez Bot（如小助手）以自身人设翻译并吐槽'),
+    handoffToAgent: Schema.boolean().default(false).description('抓取并发送推文原文/截图后，是否将推文内容交给当前 Megrez Bot 以自身人设翻译并吐槽'),
     handoffCooldownSec: Schema.number().min(0).default(8).description('同群连续发送纯 X 链接触发 Bot 点评的冷却秒数（防刷屏）'),
     outputLogs: Schema.boolean().default(true).description('日志调试模式'),
     detectXLinks: Schema.boolean().default(true).description('是否启用 X/Twitter 链接检测'),
@@ -1162,6 +1162,7 @@ export async function apply(ctx: Context, config: Config) {
     try {
       if (!config || config.detectXLinks === false) return next()
       if (session2.argv?.command) return next()
+      if (session2.evaluateTurnSignals().rejected) return
       const candidates = extractUrlsFromSession(session2)
       if (!candidates.length) return next()
       const found = new Map<string, string>()
@@ -1191,49 +1192,57 @@ export async function apply(ctx: Context, config: Config) {
         const remainder = rawStripped.replace(_urlRe, '').replace(/[\s,，。!?！？、:：]+/g, '').trim()
         const ext = session2 as unknown as {
           megrezContextPrefix?: string
-          megrezBypassMention?: boolean
-          megrezSuppressTurn?: boolean
-          megrezPromoteGroupTurn?: () => boolean
+          megrezContentTypes?: string[]
         }
+        const alreadyX = ext.megrezContentTypes?.includes('x_tweet') === true
 
         if (config.handoffToAgent && fetchedTweets.length > 0) {
-          const tweetBlock = buildAgentTweetContext(fetchedTweets, Boolean(remainder))
-          ext.megrezContextPrefix = ext.megrezContextPrefix?.trim()
-            ? `${ext.megrezContextPrefix.trim()}\n\n${tweetBlock}`
-            : tweetBlock
-
-          if (!ext.megrezSuppressTurn) {
-            const channelKey = `${session2.platform || 'im'}:${session2.guildId || session2.channelId || session2.userId || 'default'}`
-            const cooldownMs = Math.max(0, (config.handoffCooldownSec ?? 8) * 1000)
-            const now = Date.now()
-            const lastAt = lastHandoffAtByChannel.get(channelKey) ?? 0
-            const explicitlyAddressed = Boolean(
-              remainder || session2.stripped?.atSelf || session2.stripped?.appel || session2.isDirect,
-            )
-
-            if (!explicitlyAddressed && cooldownMs > 0 && now - lastAt < cooldownMs) {
-              logger.info(`跳过自动 Agent 吐槽（频道冷却中 ${Math.ceil((cooldownMs - (now - lastAt)) / 1000)}s）`)
-              ext.megrezSuppressTurn = true
-            } else {
-              const promoted =
-                typeof ext.megrezPromoteGroupTurn === 'function'
-                  ? ext.megrezPromoteGroupTurn()
-                  : true
-              if (promoted) {
-                ext.megrezBypassMention = true
-                lastHandoffAtByChannel.set(channelKey, now)
-                if (lastHandoffAtByChannel.size > 128) {
-                  const oldest = lastHandoffAtByChannel.keys().next().value
-                  if (oldest !== undefined) lastHandoffAtByChannel.delete(oldest)
-                }
+          if (!alreadyX) {
+            const tweetBlock = buildAgentTweetContext(fetchedTweets, Boolean(remainder))
+            ext.megrezContextPrefix = ext.megrezContextPrefix?.trim()
+              ? `${ext.megrezContextPrefix.trim()}\n\n${tweetBlock}`
+              : tweetBlock
+            ext.megrezContentTypes = [...(ext.megrezContentTypes ?? []), 'x_tweet']
+            const signals = session2.evaluateTurnSignals()
+            if (!signals.rejected && !signals.suppressed && !signals.wake) {
+              const platformKey = (session2.platform || '').trim()
+              const accountKey = (session2.selfId || '').trim()
+              const isDirect = Boolean(session2.isDirect)
+              const scopeId = (isDirect
+                ? session2.channelId || session2.userId || ''
+                : session2.guildId || session2.channelId || ''
+              ).trim()
+              const channelKey =
+                platformKey && accountKey && scopeId
+                  ? accountRoomId(platformKey, accountKey, isDirect ? `dm:${scopeId}` : scopeId)
+                  : null
+              const cooldownMs = Math.max(0, (config.handoffCooldownSec ?? 8) * 1000)
+              const now = Date.now()
+              const lastAt = channelKey ? lastHandoffAtByChannel.get(channelKey) ?? 0 : 0
+              const explicitlyAddressed = Boolean(
+                remainder || session2.stripped?.atSelf || session2.stripped?.appel || session2.isDirect,
+              )
+              if (channelKey && !explicitlyAddressed && cooldownMs > 0 && now - lastAt < cooldownMs) {
+                logger.info(`跳过自动 Agent 吐槽（频道冷却中 ${Math.ceil((cooldownMs - (now - lastAt)) / 1000)}s）`)
+                session2.signalTurn({ action: 'suppress', reason: 'x-handoff-cooldown' })
               } else {
-                ext.megrezSuppressTurn = true
+                session2.signalTurn({
+                  action: 'wake',
+                  reason: 'x-handoff',
+                  bypassMention: true,
+                })
+                if (channelKey) {
+                  lastHandoffAtByChannel.set(channelKey, now)
+                  if (lastHandoffAtByChannel.size > 128) {
+                    const oldest = lastHandoffAtByChannel.keys().next().value
+                    if (oldest !== undefined) lastHandoffAtByChannel.delete(oldest)
+                  }
+                }
               }
             }
           }
-        } else if (!remainder) {
-          // Legacy mode (handoffToAgent=false): suppress redundant AI Agent turn for bare X URL(s).
-          ext.megrezSuppressTurn = true
+        } else if (!remainder && !alreadyX) {
+          session2.signalTurn({ action: 'suppress', reason: 'x-preview' })
         }
       }
     } catch (err) {
@@ -1664,7 +1673,7 @@ async function translate(
   let provider: string | undefined
   let model: string | undefined
   const rawModel = (config.model ?? '').trim()
-  if (rawModel && rawModel.toLowerCase() !== 'default') {
+  if (rawModel) {
     const slash = rawModel.indexOf('/')
     if (slash > 0) {
       provider = rawModel.slice(0, slash).trim() || undefined

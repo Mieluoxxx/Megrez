@@ -36,6 +36,9 @@ export class Puppeteer extends Service {
   constructor(ctx: Context, public config: Puppeteer.Config) {
     super(ctx, 'puppeteer');
     if (!this.config) this.config = {} as Puppeteer.Config;
+    if (Object.prototype.hasOwnProperty.call(this.config, 'executablePath')) {
+      throw new Error('puppeteer-obscura config "executablePath" has been removed; use "executable".');
+    }
   }
 
   get endpoint(): string {
@@ -49,11 +52,10 @@ export class Puppeteer extends Service {
   }
 
   get executable(): string {
-    return this._executable ?? this.config?.executablePath ?? this.config?.executable ?? 'obscura';
+    return this._executable ?? this.config?.executable ?? 'obscura';
   }
 
   private _executable: string | null = null;
-  private _browserShim: any = null;
   _stopping = false;
   _reconnecting = false;
   _everStarted = false;
@@ -162,7 +164,7 @@ export class Puppeteer extends Service {
             return;
           }
           this._process = await launchObscura({
-            executable: this.config.executable ?? this.config.executablePath ?? 'obscura',
+            executable: this.config.executable ?? 'obscura',
             port: this.config.port ?? 9222,
             host: this.config.host ?? '127.0.0.1',
             stealth: this.config.stealth ?? false,
@@ -232,19 +234,6 @@ export class Puppeteer extends Service {
       }
       await new Promise((resolve) => { setTimeout(resolve, 200) });
     }
-  }
-
-  get browser(): any {
-    if (!this._browserShim) {
-      const service = this;
-      this._browserShim = {
-        newPage: () => service.page(),
-        close: () => service.stop(),
-        wsEndpoint: () => service.endpoint,
-        pages: () => Promise.resolve(service.pages)
-      };
-    }
-    return this._browserShim;
   }
 
   async launch(): Promise<void> {
@@ -336,7 +325,7 @@ export class Puppeteer extends Service {
       logger.info('正在启动 Obscura 浏览器服务（autoLaunch: %s）', this.config.autoLaunch === false ? '关闭，连接已有实例' : '开启');
       if (this.config.autoLaunch !== false) {
         this._process = await launchObscura({
-          executable: this.config.executable ?? this.config.executablePath ?? 'obscura',
+          executable: this.config.executable ?? 'obscura',
           port: this.config.port ?? 9222,
           host: this.config.host ?? '127.0.0.1',
           stealth: this.config.stealth ?? false,
@@ -358,7 +347,7 @@ export class Puppeteer extends Service {
       const host = this.config.host ?? '127.0.0.1';
       const port = this.config.port ?? 9222;
       const endpoint = this._process?.endpoint ?? ('ws://' + host + ':' + port + '/devtools/browser');
-      const resolvedExecutable = this._process?.binaryPath ?? this.config.executable ?? this.config.executablePath ?? 'obscura';
+      const resolvedExecutable = this._process?.binaryPath ?? this.config.executable ?? 'obscura';
       const client = new CdpClient(endpoint, {
         requestTimeout: this.config.requestTimeout ?? 120000,
         debugLog: this.config.debug ? (message) => logger.debug(message) : null
@@ -414,7 +403,6 @@ export class Puppeteer extends Service {
 export namespace Puppeteer {
   export interface Config {
     executable: string;
-    executablePath: string;
     port: number;
     host: string;
     autoLaunch: boolean;
@@ -442,7 +430,6 @@ export namespace Puppeteer {
 export const Config: Schema<Puppeteer.Config> = Schema.intersect([
   Schema.object({
     executable: Schema.string().default('obscura').description('Obscura 可执行文件路径或 PATH 中的程序名，找不到且开启自动下载时会按系统自动下载'),
-    executablePath: Schema.string().default('').description('兼容官方插件配置名的可执行文件路径（与上面 executable 二选一，优先用 executable）'),
     autoLaunch: Schema.boolean().default(true).description('由插件自动启动 Obscura 进程，关闭后需自行运行并连接已有实例'),
     autoDownload: Schema.boolean().default(true).description('找不到 Obscura 可执行文件时，自动识别系统与架构并下载对应官方预编译包'),
     downloadDir: Schema.string().default('').description('自动下载的缓存目录（留空使用用户目录下的 .obscura-koishi）'),

@@ -1,5 +1,6 @@
 import {
   callGeminiWakeupDecision,
+  isDecisionModerationBlocked,
   resolveDecisionEndpoint,
   type DecisionEvalResult,
   type MegrezBotConfig,
@@ -71,22 +72,6 @@ export function isBareKeywordCall(rawText: string, keywords: string[]): boolean 
     .toLowerCase();
   if (!cleaned) return false;
   return keywords.some((k) => k.trim().toLowerCase() === cleaned);
-}
-
-/** Legacy strict prefix regex used as a safe fallback if Decision 1 is unavailable/times out. */
-export function matchesStrictPrefixFallback(
-  rawText: string,
-  keywords: string[],
-): boolean {
-  const trimmed = rawText.trim();
-  if (!trimmed) return false;
-  return keywords.some((kw) => {
-    const clean = kw.trim();
-    if (!clean) return false;
-    return new RegExp(`^@?${escapeRegExp(clean)}(?:[:,，：\\s]+|$)`, "i").test(
-      trimmed,
-    );
-  });
 }
 
 export class SemanticWakeupEngine {
@@ -286,14 +271,10 @@ export class SemanticWakeupEngine {
 
     const endpoint = resolveDecisionEndpoint(this.guardCfg);
     if (!endpoint) {
-      const fallbackWake =
-        opts.reason === "quote" ||
-        (opts.reason === "keyword" &&
-          matchesStrictPrefixFallback(opts.rawText, opts.keywords));
       return {
-        shouldWake: fallbackWake,
+        shouldWake: opts.reason === "quote",
         reason: opts.reason,
-        prob: fallbackWake ? 1 : 0,
+        prob: opts.reason === "quote" ? 1 : 0,
         threshold,
         choice: "fallback",
         latencyMs: 0,
@@ -320,7 +301,11 @@ export class SemanticWakeupEngine {
         timeoutMs: this.timeoutMs,
       });
 
-      const shouldWake = res.shouldReplyProb >= threshold;
+      const blockedByModeration =
+        res.moderation !== undefined &&
+        isDecisionModerationBlocked(res.moderation);
+      const shouldWake =
+        !blockedByModeration && res.shouldReplyProb >= threshold;
       return {
         shouldWake,
         reason: opts.reason,
@@ -332,14 +317,10 @@ export class SemanticWakeupEngine {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const fallbackWake =
-        opts.reason === "quote" ||
-        (opts.reason === "keyword" &&
-          matchesStrictPrefixFallback(opts.rawText, opts.keywords));
       return {
-        shouldWake: fallbackWake,
+        shouldWake: opts.reason === "quote",
         reason: opts.reason,
-        prob: fallbackWake ? 1 : 0,
+        prob: opts.reason === "quote" ? 1 : 0,
         threshold,
         choice: "fallback",
         latencyMs: 0,

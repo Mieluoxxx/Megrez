@@ -1,11 +1,8 @@
-import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
-import net from "node:net";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { promisify } from "node:util";
 
 import type { Context } from "cordis";
 
@@ -22,25 +19,18 @@ import type {
   ControlPlaneMemoryProposal,
   MutateSharedMemoryInput,
 } from "./control-plane-memory.js";
-import { Logger, Service } from "./runtime.js";
-import * as roomStore from "./rooms/federation-store.js";
-import { resolveRoomTargets } from "./rooms/routing.js";
-import { GroupMemory } from "./group-memory/store.js";
+import { Service } from "./runtime.js";
 import { RoomTurnLedger } from "./rooms/turn-ledger.js";
 import { groupInput } from "./group-memory/input.js";
-import { ensureStewardColumn, roomSettings, updateRoom } from "./rooms/settings.js";
-import { dispatchFederatedRoom } from "./rooms/federation-delivery.js";
-import {
-  buildDelegationPrompt,
-  buildVerifierPrompt,
-  parseVerifierVerdict,
-} from "./delegation.js";
+import { roomSettings } from "./rooms/settings.js";
+import { WorkRelay } from "./work/relay.js";
 
-const execFileAsync = promisify(execFile);
-const logger = new Logger("megrez:federation");
-
-export const MEGREZ_HOST_DOC = "megrez.host";
 export const DEFAULT_HERDR_BRIDGE_PORT = 7878;
+
+export interface ChiefAuthority {
+  uuid: string;
+  epoch: number;
+}
 
 export interface HostBotSummary {
   id: string;
@@ -86,7 +76,6 @@ export interface DiscoveredPeer {
   state: "connected" | "offline" | "local";
   ips: string[];
   port: number;
-  token: string | null;
   controlSocket: string | null;
   bots: HostBotSummary[];
   rooms: Array<{ id: string; name: string; members: string[]; steward: string | null; anchorHost: string }>;
@@ -195,185 +184,28 @@ export function parseBotAddress(
   };
 }
 
-class HcClient {
-  private proc: ReturnType<typeof spawn> | null = null;
-  private nextId = 1;
-  private buf = "";
-  private pending = new Map<
-    number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
-  >();
+class PeerRpcRemoteError extends Error {}
 
-  private ensureStarted(): void {
-    if (this.proc && !this.proc.killed) return;
-    const child = spawn("hc", ["connect"], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PATH: `${os.homedir()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ""}`,
-      },
-    });
-    this.proc = child;
-    child.stdout?.on("data", (chunk: Buffer) => {
-      this.buf += chunk.toString("utf8");
-      let nl: number;
-      while ((nl = this.buf.indexOf("\n")) >= 0) {
-        const line = this.buf.slice(0, nl).trim();
-        this.buf = this.buf.slice(nl + 1);
-        if (!line) continue;
-        let msg: { id?: number; result?: unknown; error?: { message?: string } };
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (typeof msg.id === "number" && this.pending.has(msg.id)) {
-          const entry = this.pending.get(msg.id)!;
-          this.pending.delete(msg.id);
-          clearTimeout(entry.timer);
-          if (msg.error) entry.reject(new Error(msg.error.message || "hc rpc error"));
-          else entry.resolve(msg.result);
-        }
-      }
-    });
-    const failAll = (reason: string) => {
-      if (this.proc === child) this.proc = null;
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.reject(new Error(reason));
-      }
-      this.pending.clear();
-    };
-    child.on("error", (err) => failAll(err.message));
-    child.on("exit", (code) => failAll(`hc connect exited (${code ?? "null"})`));
-  }
-
-  async call<T = Record<string, unknown>>(
-    method: string,
-    params: Record<string, unknown> = {},
-    timeoutMs = 8_000,
-  ): Promise<T> {
-    this.ensureStarted();
-    const child = this.proc;
-    if (!child?.stdin) throw new Error("hc connect stdin unavailable");
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`hc ${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (v) => resolve(v as T),
-        reject,
-        timer,
-      });
-      try {
-        child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
-  }
-
-  close(): void {
-    const child = this.proc;
-    this.proc = null;
-    if (child) {
-      try {
-        child.stdin?.end();
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
+class PeerDispatchQueuedError extends Error {
+  readonly id: string;
+  constructor(id: string) {
+    super(`Queued in mailbox ${id}`);
+    this.id = id;
   }
 }
 
-async function callTcpJsonRpc<T = Record<string, unknown>>(opts: {
-  host: string;
-  port: number;
-  token: string;
-  method: string;
-  params?: Record<string, unknown>;
-  botId?: string;
-  connectTimeoutMs?: number;
-  timeoutMs?: number;
-}): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const socket = net.createConnection({ host: opts.host, port: opts.port });
-    let buf = "";
-    let authed = false;
-    let settled = false;
-    const finish = (err: Error | null, val?: T) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(connTimer);
-      clearTimeout(reqTimer);
-      try {
-        socket.destroy();
-      } catch {
-        // ignore
-      }
-      if (err) reject(err);
-      else resolve(val as T);
-    };
-    const connTimer = setTimeout(
-      () => finish(new Error(`TCP connect timeout to ${opts.host}:${opts.port}`)),
-      opts.connectTimeoutMs ?? 2_500,
-    );
-    const reqTimer = setTimeout(
-      () => finish(new Error(`Peer RPC timeout (${opts.method}) to ${opts.host}:${opts.port}`)),
-      opts.timeoutMs ?? 120_000,
-    );
-    socket.once("error", (err) => finish(err));
-    socket.once("close", () => {
-      if (!settled) finish(new Error(`Peer socket closed before ${opts.method} reply`));
-    });
-    socket.once("connect", () => {
-      clearTimeout(connTimer);
-      const helloParams: Record<string, unknown> = { token: opts.token };
-      if (opts.botId) helloParams.bot_id = opts.botId;
-      socket.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "auth.hello", params: helloParams })}\n`,
-      );
-    });
-    socket.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        let msg: { id?: number; result?: unknown; error?: { message?: string } };
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (msg.id === 1 && !authed) {
-          if (msg.error) return finish(new Error(msg.error.message || "Peer auth.hello failed"));
-          authed = true;
-          socket.write(
-            `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: opts.method, params: opts.params ?? {} })}\n`,
-          );
-        } else if (msg.id === 2) {
-          if (msg.error) return finish(new Error(msg.error.message || `${opts.method} failed`));
-          return finish(null, msg.result as T);
-        }
-      }
-    });
-  });
+class PeerDispatchRejectedError extends Error {
+  readonly status: number | undefined;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
 }
+
+class PeerDispatchUnknownError extends Error {}
 
 /**
  * Autonomous Peer Federation & Multi-Host Group Room Service (`ctx.federation`).
- *
- * Uses `herdr-core` (`hc`) natively as the SSH-authenticated trust ring for:
- * - Advertising this host's autonomous Bots & endpoints (`megrez.host` doc)
- * - Discovering trusted peer hosts and fetching their API tokens securely via `file.read --on`
- * - Routing cross-host `bot@host` delegations and Federated Group Room turns (direct TCP with `hc exec` fallback)
  */
 export class FederationService extends Service<FederationServiceConfig> {
   static readonly inject = {
@@ -385,15 +217,9 @@ export class FederationService extends Service<FederationServiceConfig> {
   readonly port: number;
   readonly apiToken: string;
   readonly homeDir: string;
-  private readonly enableHerdrCore: boolean;
   private readonly db: DatabaseSync;
-  readonly groupMemory: GroupMemory;
   private readonly turns: RoomTurnLedger;
   private stopped = false;
-  private hc: HcClient | null = null;
-  private peersCache: { at: number; peers: DiscoveredPeer[] } | null = null;
-  private staticPeers = new Map<string, DiscoveredPeer>();
-  private advertiseTimer: NodeJS.Timeout | null = null;
   private cpHeartbeatTimer: NodeJS.Timeout | null = null;
   private cpSyncTimer: NodeJS.Timeout | null = null;
   private cpSyncInFlight = false;
@@ -403,12 +229,14 @@ export class FederationService extends Service<FederationServiceConfig> {
   private cpUrl: string | null = null;
   private cpToken: string | null = null;
   private cpIntervalMs = 15_000;
-  activeButlerAddress = "chief@primary";
-  butlerEpoch = 1;
+  activeButlerAddress: string = "";
+  activeButlerUuid: string = "";
+  butlerEpoch: number = 0;
   private lastMemoryRev = -1;
   private memorySyncing = false;
   private bundlesSynced = false;
   private roomListeners = new Set<(event: string, payload: Record<string, unknown>) => void>();
+  private readonly workRelay: WorkRelay;
 
   constructor(ctx: Context, config: FederationServiceConfig = {}) {
     super(ctx, "federation", false);
@@ -423,8 +251,27 @@ export class FederationService extends Service<FederationServiceConfig> {
     this.port = Number(config.port ?? process.env.MEGREZ_HERDR_PORT ?? DEFAULT_HERDR_BRIDGE_PORT);
     this.homeDir = config.homeDir ? path.resolve(expandHomePath(config.homeDir)) : resolveMegrezHome();
     this.apiToken = ensureMegrezApiToken(this.homeDir);
-    this.enableHerdrCore = config.enableHerdrCore !== false;
     this.resolveControlPlaneConfig(config.controlPlane);
+    this.workRelay = new WorkRelay({
+      hostId: this.hostId,
+      cpUrl: this.cpUrl,
+      cpToken: this.cpToken,
+      isStopped: () => this.stopped,
+      receiveEvent: async (event) => {
+        const team = this.ctx.team;
+        if (!team) throw new Error("Team service unavailable");
+        await team.receiveWorkEvent(event);
+      },
+      pendingEvents: () => {
+        const coordination = this.ctx.team?.coordination;
+        return coordination ? coordination.pendingRemoteEvents() : [];
+      },
+      confirmEvent: (event) => {
+        const coordination = this.ctx.team?.coordination;
+        if (!coordination) throw new Error("Team coordination unavailable");
+        coordination.confirmRemoteEvent(event);
+      },
+    });
 
     const dbPath =
       config.dbFile === false
@@ -436,38 +283,10 @@ export class FederationService extends Service<FederationServiceConfig> {
       mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.groupMemory = new GroupMemory(this.db);
     this.turns = new RoomTurnLedger(this.db);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS fed_rooms (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        anchor_host TEXT NOT NULL,
-        members_json TEXT NOT NULL,
-        steward TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS fed_room_messages (
-        id TEXT PRIMARY KEY,
-        room_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        sender TEXT NOT NULL,
-        sender_name TEXT NOT NULL,
-        sender_host TEXT NOT NULL,
-        role TEXT NOT NULL,
-        text TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_fed_room_msgs_room_seq
-        ON fed_room_messages(room_id, seq);
-    `);
-    ensureStewardColumn(this.db, "fed_rooms");
   }
 
   onRoomEvent(fn: (event: string, payload: Record<string, unknown>) => void): () => void {
@@ -515,6 +334,24 @@ export class FederationService extends Service<FederationServiceConfig> {
     this.cpIntervalMs = Math.max(5_000, intervalMs || 15_000);
   }
 
+  private applyButlerAppointment(raw: { address?: unknown; uuid?: unknown; epoch?: unknown } | null | undefined): void {
+    const address = raw && typeof raw.address === "string" ? raw.address.trim() : "";
+    const uuid = raw && typeof raw.uuid === "string" ? raw.uuid.trim() : "";
+    const epoch = raw && typeof raw.epoch === "number" && Number.isInteger(raw.epoch) && raw.epoch > 0 ? raw.epoch : 0;
+    const valid = Boolean(address && uuid && epoch > 0);
+    const nextAddress = valid ? address : "";
+    const nextUuid = valid ? uuid : "";
+    const nextEpoch = valid ? epoch : 0;
+    const changed =
+      nextAddress !== this.activeButlerAddress ||
+      nextUuid !== this.activeButlerUuid ||
+      nextEpoch !== this.butlerEpoch;
+    this.activeButlerAddress = nextAddress;
+    this.activeButlerUuid = nextUuid;
+    this.butlerEpoch = nextEpoch;
+    if (changed || !this.bundlesSynced) this.syncLocalBotBundles();
+  }
+
   async sendControlPlaneHeartbeat(): Promise<boolean> {
     if (this.stopped || !this.cpUrl || !this.cpToken) return false;
     if (this.cpSyncInFlight) {
@@ -542,24 +379,16 @@ export class FederationService extends Service<FederationServiceConfig> {
         }),
         signal: AbortSignal.timeout(5_000),
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        this.applyButlerAppointment(null);
+        return false;
+      }
       const data = (await res.json()) as {
-        mailbox?: Array<{ id: string; targetBot: string; kind: "room_turn" | "peer_send"; payload: Record<string, unknown> }>;
-        butler?: { address?: string; epoch?: number };
+        mailbox?: Array<{ id: string; targetBot: string; kind: string; payload: Record<string, unknown> }>;
+        butler?: { address?: unknown; uuid?: unknown; epoch?: unknown } | null;
         memory_rev?: number;
       };
-      if (data.butler?.address) {
-        const nextAddr = String(data.butler.address);
-        const nextEpoch = typeof data.butler.epoch === "number" ? data.butler.epoch : this.butlerEpoch;
-        const changed = nextAddr !== this.activeButlerAddress || nextEpoch !== this.butlerEpoch;
-        this.activeButlerAddress = nextAddr;
-        this.butlerEpoch = nextEpoch;
-        if (changed || !this.bundlesSynced) {
-          this.syncLocalBotBundles();
-        }
-      } else if (!this.bundlesSynced) {
-        this.syncLocalBotBundles();
-      }
+      this.applyButlerAppointment(data.butler);
       if (typeof data.memory_rev === "number" && (this.lastMemoryRev < 0 || data.memory_rev !== this.lastMemoryRev)) {
         void this.syncMemoryFromControlPlane().catch(() => undefined);
       }
@@ -568,8 +397,10 @@ export class FederationService extends Service<FederationServiceConfig> {
           void this.processMailboxItem(item).catch(() => undefined);
         }
       }
+      this.workRelay.schedule();
       return true;
     } catch {
+      this.applyButlerAppointment(null);
       return false;
     } finally {
       this.cpSyncInFlight = false;
@@ -612,6 +443,112 @@ export class FederationService extends Service<FederationServiceConfig> {
     return Boolean(this.cpUrl && this.cpToken);
   }
 
+  async resolveWorkTarget(ref: string): Promise<{ hostId: string; id: string; uuid: string; name: string; private: boolean }> {
+    return this.workRelay.resolveWorkTarget(ref);
+  }
+
+  async publishWorkReply(input: {
+    roomId: string;
+    callerBotId: string;
+    callerUuid: string;
+    workId: string;
+    attemptId: string;
+    phase: "question" | "result";
+    text: string;
+  }): Promise<number> {
+    return this.workRelay.publishWorkReply(input);
+  }
+
+  async verifyChannelOwner(platform: string, accountId: string, userId: string): Promise<boolean> {
+    const cleanPlatform = String(platform ?? "").trim();
+    const cleanAccount = String(accountId ?? "").trim();
+    const cleanUser = String(userId ?? "").trim();
+    if (!cleanPlatform || !cleanAccount || !cleanUser) {
+      throw new Error("Channel owner verification requires platform, accountId and userId");
+    }
+    if (!this.cpUrl || !this.cpToken) {
+      throw new Error("Control Plane not configured; cannot verify channel owner");
+    }
+    let res: Awaited<ReturnType<typeof fetch>>;
+    try {
+      res = await fetch(`${this.cpUrl}/v1/owner/verify`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${this.cpToken}`,
+        },
+        body: JSON.stringify({
+          platform: cleanPlatform,
+          account_id: cleanAccount,
+          user_id: cleanUser,
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Control Plane channel owner verification failed: ${msg}`);
+    }
+    const data = (await res.json().catch(() => null)) as {
+      ok?: unknown;
+      owner?: unknown;
+      error?: unknown;
+    } | null;
+    if (!res.ok) {
+      const reason = data && typeof data.error === "string" ? data.error : `HTTP ${res.status}`;
+      throw new Error(`Control Plane channel owner verification failed: ${reason}`);
+    }
+    if (!data || data.ok !== true || typeof data.owner !== "boolean") {
+      throw new Error("Control Plane channel owner verification returned malformed response");
+    }
+    return data.owner;
+  }
+
+  private readChiefGrant(): { token: string; uuid: string; epoch: number } | null {
+    const grantPath = path.join(this.homeDir, "chief-grant.json");
+    try {
+      const info = lstatSync(grantPath);
+      if (!info.isFile()) return null;
+      if ((info.mode & 0o077) !== 0) return null;
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      if (uid !== null && info.uid !== uid) return null;
+      const parsed: unknown = JSON.parse(readFileSync(grantPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const record = parsed as Record<string, unknown>;
+      const token = typeof record.token === "string" ? record.token.trim() : "";
+      const uuid = typeof record.uuid === "string" ? record.uuid.trim() : "";
+      const epoch =
+        typeof record.epoch === "number" && Number.isInteger(record.epoch) && record.epoch > 0
+          ? record.epoch
+          : 0;
+      if (!token || !uuid || !epoch) return null;
+      return { token, uuid, epoch };
+    } catch {
+      return null;
+    }
+  }
+
+  private chiefAuthorityHeaders(authority?: ChiefAuthority): Record<string, string> | null {
+    const bearer = this.cpToken?.trim() ?? "";
+    if (!authority || !bearer || !bearer.startsWith("sk_machine_")) return null;
+    const uuid = typeof authority.uuid === "string" ? authority.uuid.trim() : "";
+    const epoch =
+      typeof authority.epoch === "number" && Number.isInteger(authority.epoch) && authority.epoch > 0
+        ? authority.epoch
+        : 0;
+    const localUuid = this.activeButlerUuid.trim();
+    const localEpoch = this.butlerEpoch;
+    if (!uuid || !localUuid || uuid.toLowerCase() !== localUuid.toLowerCase()) return null;
+    if (!epoch || !Number.isInteger(localEpoch) || localEpoch <= 0 || epoch !== localEpoch) return null;
+    const grant = this.readChiefGrant();
+    if (!grant) return null;
+    if (grant.uuid.toLowerCase() !== localUuid.toLowerCase() || grant.epoch !== epoch) return null;
+    return {
+      "X-Megrez-Chief-Grant": grant.token,
+      "X-Megrez-Chief-UUID": localUuid,
+      "X-Megrez-Chief-Epoch": String(epoch),
+    };
+  }
+
   async syncMemoryFromControlPlane(): Promise<{
     rev: number;
     entries: ControlPlaneMemoryEntry[];
@@ -648,15 +585,22 @@ export class FederationService extends Service<FederationServiceConfig> {
 
   async mutateControlPlaneMemory(
     input: MutateSharedMemoryInput,
+    authority?: ChiefAuthority,
   ): Promise<{ ok: boolean; rev?: number; entry?: ControlPlaneMemoryEntry | null; changes?: number; reason?: string }> {
     if (!this.cpUrl || !this.cpToken) {
       return { ok: false, reason: "Control Plane not configured" };
     }
+    const chiefHeaders = this.chiefAuthorityHeaders(authority);
+    if (!chiefHeaders) {
+      return { ok: false, reason: "Valid chief authority is required for global memory mutation" };
+    }
     const res = await fetch(`${this.cpUrl}/v1/memory/mutate`, {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${this.cpToken}`,
+        ...chiefHeaders,
       },
       body: JSON.stringify({
         action: input.action,
@@ -736,15 +680,22 @@ export class FederationService extends Service<FederationServiceConfig> {
     decision: "approve" | "reject",
     reviewer: string,
     reason?: string,
+    authority?: ChiefAuthority,
   ): Promise<{ ok: boolean; rev?: number; proposal?: ControlPlaneMemoryProposal; reason?: string }> {
     if (!this.cpUrl || !this.cpToken) {
       return { ok: false, reason: "Control Plane not configured" };
     }
+    const chiefHeaders = this.chiefAuthorityHeaders(authority);
+    if (!chiefHeaders) {
+      return { ok: false, reason: "Valid chief authority is required for proposal review" };
+    }
     const res = await fetch(`${this.cpUrl}/v1/memory/proposals/${encodeURIComponent(id)}/${decision}`, {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${this.cpToken}`,
+        ...chiefHeaders,
       },
       body: JSON.stringify({ reviewer, reason }),
       signal: AbortSignal.timeout(10_000),
@@ -767,46 +718,61 @@ export class FederationService extends Service<FederationServiceConfig> {
     address: string,
     op: "inspect" | "mutate",
     payload: Record<string, unknown> = {},
+    authority?: ChiefAuthority,
   ): Promise<Record<string, unknown>> {
     const parsed = parseBotAddress(address, this.hostId);
-    if (parsed.hostId.toLowerCase() === this.hostId.toLowerCase()) {
-      return this.handleIncomingPeerRpc(
-        op === "inspect" ? "peer.memory_inspect" : "peer.memory_mutate",
-        { bot_id: parsed.botId, ...payload },
-      );
+    if (!parsed.botId || !parsed.hostId) {
+      throw new Error("Remote bot memory requires a canonical bot@host address");
     }
-    if (this.cpUrl && this.cpToken) {
-      const res = await fetch(`${this.cpUrl}/v1/bots/${encodeURIComponent(parsed.canonical)}/memory`, {
-        method: op === "inspect" ? "GET" : "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${this.cpToken}`,
-        },
-        ...(op === "mutate" ? { body: JSON.stringify(payload) } : {}),
-        signal: AbortSignal.timeout(15_000),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok || data.ok === false) {
-        throw new Error(String(data.error || data.reason || `HTTP ${res.status}`));
-      }
-      return data;
+    if (!this.cpUrl || !this.cpToken) {
+      throw new Error("Control Plane not configured; remote bot memory requires the Control Plane API");
     }
-    return this.callPeerRpc<Record<string, unknown>>(
-      parsed.hostId,
-      op === "inspect" ? "peer.memory_inspect" : "peer.memory_mutate",
-      { bot_id: parsed.botId, ...payload },
-    );
+    const chiefHeaders = this.chiefAuthorityHeaders(authority);
+    if (!chiefHeaders) {
+      throw new Error("Valid chief authority is required for cross-bot memory access");
+    }
+    const bodyPayload: Record<string, unknown> = { ...payload };
+    for (const key of ["bot_id", "botId", "bot_uuid", "botUuid", "address", "canonical", "host_id"]) {
+      delete bodyPayload[key];
+    }
+    const res = await fetch(`${this.cpUrl}/v1/bots/${encodeURIComponent(parsed.canonical)}/memory`, {
+      method: op === "inspect" ? "GET" : "POST",
+      redirect: "error",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${this.cpToken}`,
+        ...chiefHeaders,
+      },
+      ...(op === "mutate" ? { body: JSON.stringify(bodyPayload) } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok || data.ok === false) {
+      throw new Error(String(data.error || data.reason || `HTTP ${res.status}`));
+    }
+    return data;
   }
 
   private async processMailboxItem(item: {
     id: string;
     targetBot: string;
-    kind: "room_turn" | "peer_send";
+    kind: string;
     payload: Record<string, unknown>;
   }): Promise<void> {
     if (!this.cpUrl || !this.cpToken) return;
-    const rpcMethod = item.kind === "room_turn" ? "peer.room_turn" : "peer.send_message";
-    const result = (await this.handleIncomingPeerRpc(rpcMethod, item.payload)) as {
+    const payload = { ...item.payload };
+    if (!payload.bot_id && item.targetBot) payload.bot_id = item.targetBot;
+    const isRoomTurn = item.kind === "room_turn";
+    const isHcEvent = item.kind === "hc_event" || payload.kind === "hc_event";
+    if (isRoomTurn) {
+      const roomId = typeof payload.room_id === "string" ? payload.room_id.trim() : "";
+      if (!roomId) return;
+      const room = await this.getRoom(roomId).catch(() => null);
+      const member = `${item.targetBot}@${this.hostId}`.toLowerCase();
+      if (!room || !room.members.some((m) => m.toLowerCase() === member)) return;
+    }
+    const rpcMethod = isRoomTurn ? "peer.room_turn" : isHcEvent ? "peer.hc_event" : "peer.send_message";
+    const result = (await this.handleIncomingPeerRpc(rpcMethod, payload)) as {
       bot_name?: string;
       text?: string;
       error?: string;
@@ -821,7 +787,7 @@ export class FederationService extends Service<FederationServiceConfig> {
       body: JSON.stringify({
         id: item.id,
         failed: Boolean(result.error),
-        room_id: typeof item.payload.room_id === "string" ? item.payload.room_id : undefined,
+        room_id: isRoomTurn && typeof payload.room_id === "string" ? payload.room_id : undefined,
         sender: `${item.targetBot}@${this.hostId}`,
         sender_name: result?.bot_name || item.targetBot,
         sender_host: this.hostId,
@@ -834,14 +800,6 @@ export class FederationService extends Service<FederationServiceConfig> {
   protected async start(): Promise<void> {
     const reporter = this.ctx.health?.claim("federation", this.ctx);
     await this.registerFederationTools();
-    if (this.enableHerdrCore) {
-      this.hc = new HcClient();
-      void this.advertiseLocalHost().catch(() => undefined);
-      this.advertiseTimer = setInterval(() => {
-        void this.advertiseLocalHost().catch(() => undefined);
-      }, 60_000);
-      this.advertiseTimer.unref?.();
-    }
     if (this.cpUrl && this.cpToken) {
       // Short boot delay ensures sibling `team` & `herdrBridge` plugins are mounted before the first heartbeat.
       const bootBeat = () => {
@@ -879,10 +837,6 @@ export class FederationService extends Service<FederationServiceConfig> {
 
   protected async stop(): Promise<void> {
     this.stopped = true;
-    if (this.advertiseTimer) {
-      clearInterval(this.advertiseTimer);
-      this.advertiseTimer = null;
-    }
     if (this.cpHeartbeatTimer) {
       clearInterval(this.cpHeartbeatTimer);
       this.cpHeartbeatTimer = null;
@@ -893,8 +847,7 @@ export class FederationService extends Service<FederationServiceConfig> {
     }
     this.offStatusEvents?.();
     this.offStatusEvents = null;
-    this.hc?.close();
-    this.hc = null;
+    await this.workRelay.stop();
     this.db.close();
   }
 
@@ -948,208 +901,76 @@ export class FederationService extends Service<FederationServiceConfig> {
       host_id: this.hostId,
       hostname: os.hostname(),
       port: this.port,
-      ips: collectPrivateIPv4s(),
+      ips: this.port > 0 ? collectPrivateIPv4s() : [],
       control_socket: this.ctx.control?.socketPath ?? null,
       pid: process.pid,
       bots: this.getLocalBotSummaries(),
-      rooms: this.listLocalRooms().map((r) => ({
-        id: r.id,
-        name: r.name,
-        members: r.members,
-        steward: r.steward,
-        anchorHost: r.anchorHost,
-      })),
+      rooms: [],
       updated_at: Date.now(),
     };
   }
 
-  async advertiseLocalHost(): Promise<boolean> {
-    if (this.cpUrl && this.cpToken) {
-      void this.sendControlPlaneHeartbeat().catch(() => undefined);
+  async discoverPeers(_opts?: { force?: boolean }): Promise<DiscoveredPeer[]> {
+    if (!this.cpUrl || !this.cpToken) {
+      throw new PeerRpcRemoteError("Control Plane not configured; the host directory is authoritative on Control Plane");
     }
-    if (!this.enableHerdrCore || !this.hc) return Boolean(this.cpUrl && this.cpToken);
-    const doc = this.buildLocalHostDoc();
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const cur = await this.hc.call<{ version?: number }>(
-          "doc.get",
-          { name: MEGREZ_HOST_DOC },
-          4_000,
-        );
-        await this.hc.call(
-          "doc.set",
-          {
-            name: MEGREZ_HOST_DOC,
-            value: doc,
-            version: Number(cur?.version ?? 0),
-          },
-          4_000,
-        );
-        return true;
-      } catch {
-        // Retry once on CAS conflict
-      }
-    }
-    return false;
-  }
-
-  registerStaticPeer(peer: DiscoveredPeer): void {
-    this.staticPeers.set(peer.hostId.toLowerCase(), peer);
-  }
-
-  async discoverPeers(opts?: { force?: boolean }): Promise<DiscoveredPeer[]> {
-    const localDoc = this.buildLocalHostDoc();
-    const localPeer: DiscoveredPeer = {
-      hostId: this.hostId,
-      hcName: "local",
-      state: "local",
-      ips: ["127.0.0.1", ...localDoc.ips],
-      port: this.port,
-      token: this.apiToken,
-      controlSocket: localDoc.control_socket,
-      bots: localDoc.bots,
-      rooms: localDoc.rooms,
-      updatedAt: localDoc.updated_at,
-    };
-
-    const mergedStatic = [...this.staticPeers.values()];
-
-    // Fast path: fetch peer directory directly from thin cloud Control Plane when configured.
-    if (this.cpUrl && this.cpToken) {
-      try {
-        const res = await fetch(`${this.cpUrl}/v1/fleet`, {
-          headers: { authorization: `Bearer ${this.cpToken}` },
-          signal: AbortSignal.timeout(3_000),
-        });
-        if (res.ok) {
-          const snap = (await res.json()) as {
-            hosts?: Array<{
-              hostId: string;
-              online?: boolean;
-              ips?: string[];
-              tcpAddr?: string | null;
-              port?: number;
-              token?: string;
-              bots?: HostBotSummary[];
-              lastSeenAt?: number;
-            }>;
-          };
-          const cpPeers: DiscoveredPeer[] = [];
-          for (const h of snap.hosts ?? []) {
-            if (!h.hostId || h.hostId.toLowerCase() === this.hostId) continue;
-            const preferredIp = h.tcpAddr ? h.tcpAddr.split(":")[0] : null;
-            const ips = Array.from(new Set([...(preferredIp ? [preferredIp] : []), ...(h.ips ?? [])]));
-            cpPeers.push({
-              hostId: h.hostId.toLowerCase(),
-              hcName: h.hostId.toLowerCase(),
-              state: h.online ? "connected" : "offline",
-              ips,
-              port: Number(h.port || DEFAULT_HERDR_BRIDGE_PORT),
-              token: h.token ?? null,
-              controlSocket: null,
-              bots: Array.isArray(h.bots) ? h.bots : [],
-              rooms: [],
-              updatedAt: Number(h.lastSeenAt || 0),
-            });
-          }
-          return [localPeer, ...mergedStatic, ...cpPeers];
-        }
-      } catch {
-        // Fall through to hc trust-ring discovery when Control Plane is unreachable.
-      }
-    }
-
-    if (!this.enableHerdrCore || !this.hc) {
-      return [localPeer, ...mergedStatic];
-    }
-
-    const now = Date.now();
-    if (!opts?.force && this.peersCache && now - this.peersCache.at < 15_000) {
-      return [localPeer, ...mergedStatic, ...this.peersCache.peers];
-    }
-
-    const remotePeers: DiscoveredPeer[] = [];
+    let res: Awaited<ReturnType<typeof fetch>>;
     try {
-      const res = await this.hc.call<{
-        machines?: Array<{ name?: string; state?: string; host?: string }>;
-      }>("machine.list", {}, 5_000);
-      const machines = res?.machines ?? [];
-
-      await Promise.all(
-        machines.map(async (m) => {
-          const hcName = String(m.name ?? "").trim();
-          if (!hcName) return;
-          if (m.state !== "connected") {
-            remotePeers.push({
-              hostId: hcName,
-              hcName,
-              state: "offline",
-              ips: [],
-              port: DEFAULT_HERDR_BRIDGE_PORT,
-              token: null,
-              controlSocket: null,
-              bots: [],
-              rooms: [],
-              updatedAt: 0,
-            });
-            return;
-          }
-          try {
-            const [docRes, metaRes, tokRes] = await Promise.all([
-              this.hc!.call<{ value?: unknown; content?: string }>(
-                "doc.get",
-                { name: MEGREZ_HOST_DOC, on: hcName },
-                4_000,
-              ).catch(() => null),
-              this.hc!.call<{ text?: string; content?: string }>(
-                "file.read",
-                { path: ".megrez/herdr-bridge.json", on: hcName },
-                4_000,
-              ).catch(() => null),
-              this.hc!.call<{ text?: string; content?: string }>(
-                "file.read",
-                { path: ".megrez/api-token", on: hcName },
-                4_000,
-              ).catch(() => null),
-            ]);
-            let parsed: Partial<HostDocPayload> | null = null;
-            const docVal = docRes?.value ?? docRes?.content;
-            if (docVal && typeof docVal === "object") {
-              parsed = docVal as Partial<HostDocPayload>;
-            } else if (typeof docVal === "string" && docVal.trim()) {
-              parsed = JSON.parse(docVal) as Partial<HostDocPayload>;
-            }
-            if (!parsed) {
-              const rawMeta = String(metaRes?.text ?? metaRes?.content ?? "").trim();
-              if (rawMeta) parsed = JSON.parse(rawMeta) as Partial<HostDocPayload>;
-            }
-            if (!parsed) return;
-            const token = String(tokRes?.text ?? tokRes?.content ?? "").trim() || null;
-            const peerHostId = String(parsed.host_id || hcName).trim().toLowerCase();
-            if (peerHostId === this.hostId) return;
-            remotePeers.push({
-              hostId: peerHostId,
-              hcName,
-              state: "connected",
-              ips: Array.isArray(parsed.ips) ? parsed.ips : [],
-              port: Number(parsed.port || DEFAULT_HERDR_BRIDGE_PORT),
-              token,
-              controlSocket: parsed.control_socket ?? null,
-              bots: Array.isArray(parsed.bots) ? parsed.bots : [],
-              rooms: Array.isArray(parsed.rooms) ? parsed.rooms : [],
-              updatedAt: Number(parsed.updated_at || 0),
-            });
-          } catch {
-            // Machine doesn't run Megrez yet; skip cleanly.
-          }
-        }),
-      );
-    } catch {
-      // hc unavailable; return local peer cleanly.
+      res = await fetch(`${this.cpUrl}/v1/fleet`, {
+        headers: { authorization: `Bearer ${this.cpToken}` },
+        signal: AbortSignal.timeout(3_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new PeerRpcRemoteError(`Control Plane directory request failed: ${msg}`);
     }
-
-    this.peersCache = { at: now, peers: remotePeers };
-    return [localPeer, ...remotePeers];
+    if (!res.ok) {
+      throw new PeerRpcRemoteError(`Control Plane directory request failed (HTTP ${res.status})`);
+    }
+    const snap = (await res.json()) as {
+      hosts?: Array<{
+        hostId: string;
+        online?: boolean;
+        ips?: string[];
+        tcpAddr?: string | null;
+        port?: number;
+        bots?: HostBotSummary[];
+        lastSeenAt?: number;
+      }>;
+      rooms?: Array<{
+        id: string;
+        name: string;
+        members: string[];
+        steward: string | null;
+        anchorHost?: string;
+        anchor_host?: string;
+      }>;
+    };
+    const rooms = (snap.rooms ?? []).map((room) => ({
+      id: room.id,
+      name: room.name,
+      members: Array.isArray(room.members) ? room.members : [],
+      steward: room.steward ?? null,
+      anchorHost: room.anchorHost ?? room.anchor_host ?? "control-plane",
+    }));
+    const peers: DiscoveredPeer[] = [];
+    for (const h of snap.hosts ?? []) {
+      if (!h.hostId) continue;
+      const preferredIp = h.tcpAddr ? h.tcpAddr.split(":")[0] : null;
+      const ips = Array.from(new Set([...(preferredIp ? [preferredIp] : []), ...(h.ips ?? [])]));
+      peers.push({
+        hostId: h.hostId.toLowerCase(),
+        hcName: h.hostId.toLowerCase(),
+        state: h.online ? "connected" : "offline",
+        ips,
+        port: Number(h.port || DEFAULT_HERDR_BRIDGE_PORT),
+        controlSocket: null,
+        bots: Array.isArray(h.bots) ? h.bots : [],
+        rooms,
+        updatedAt: Number(h.lastSeenAt || 0),
+      });
+    }
+    return peers;
   }
 
   async callPeerRpc<T = Record<string, unknown>>(
@@ -1160,71 +981,104 @@ export class FederationService extends Service<FederationServiceConfig> {
   ): Promise<T> {
     const cleanHost = String(targetHost || "").trim().toLowerCase();
     if (!cleanHost || cleanHost === "local" || cleanHost === this.hostId) {
-      return (await this.handleIncomingPeerRpc(method, params)) as T;
+      return (await this.handleIncomingPeerRpc(method, this.bindLocalPeerUuid(method, params))) as T;
     }
-
-    const peers = await this.discoverPeers();
-    const peer = peers.find(
-      (p) => p.hostId === cleanHost || p.hcName.toLowerCase() === cleanHost,
-    );
-    if (!peer || peer.state === "offline") {
-      throw new Error(`Trusted host "${targetHost}" is offline or has no running Megrez instance.`);
+    let kind: "message" | "hc_event";
+    if (method === "peer.send_message") kind = "message";
+    else if (method === "peer.hc_event") kind = "hc_event";
+    else throw new PeerDispatchRejectedError(`Remote peer RPC "${method}" is not permitted`);
+    if (!this.cpUrl || !this.cpToken) {
+      throw new PeerDispatchRejectedError("Control Plane not configured; remote peer dispatch unavailable");
     }
-
-    // 1. Try direct TCP over LAN / EasyTier / Tailscale first.
-    if (peer.token && peer.ips.length > 0) {
-      for (const ip of peer.ips) {
-        try {
-          return await callTcpJsonRpc<T>({
-            host: ip,
-            port: peer.port,
-            token: peer.token,
-            method,
-            params,
-            connectTimeoutMs: 2_000,
-            timeoutMs,
-          });
-        } catch {
-          // Try next IP or fall back to herdr-core authenticated SSH exec below.
-        }
-      }
-    }
-
-    // 2. Fallback: herdr-core `hc exec --on <hcName>` against peer's local ~/.megrez/control.sock.
-    const bodyB64 = Buffer.from(JSON.stringify({ method, params }), "utf8").toString("base64");
-    const nodeOneLiner = [
-      'const http=require("node:http"),os=require("node:os"),path=require("node:path");',
-      'const sock=path.join(process.env.MEGREZ_HOME||path.join(os.homedir(),".megrez"),"control.sock");',
-      `const payload=Buffer.from("${bodyB64}","base64");`,
-      'const req=http.request({socketPath:sock,method:"POST",path:"/federation/rpc",headers:{"content-type":"application/json","content-length":payload.length}},res=>{let d="";res.on("data",c=>d+=c);res.on("end",()=>{process.stdout.write(d);process.exit(res.statusCode>=400?1:0);});});',
-      'req.on("error",e=>{process.stderr.write(e.message);process.exit(1);});',
-      "req.write(payload);req.end();",
-    ].join("");
-
-    const { stdout } = await execFileAsync(
-      "hc",
-      ["exec", "--on", peer.hcName, "--", "node", "-e", nodeOneLiner],
-      {
-        timeout: timeoutMs,
-        maxBuffer: 8 * 1024 * 1024,
-        env: {
-          ...process.env,
-          PATH: `${os.homedir()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ""}`,
+    const targetBot = String(params.bot_id ?? "").trim();
+    if (!targetBot) throw new PeerDispatchRejectedError("target_bot is required");
+    let res: Awaited<ReturnType<typeof fetch>>;
+    try {
+      res = await fetch(`${this.cpUrl}/v1/peer/dispatch`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${this.cpToken}`,
         },
-      },
-    );
-    const parsed = JSON.parse(stdout || "{}") as { ok?: boolean; result?: T; error?: string };
-    if (parsed.ok === false) {
-      throw new Error(parsed.error || `Remote peer RPC ${method} failed on ${peer.hostId}`);
+        body: JSON.stringify({
+          target_host: cleanHost,
+          target_bot: targetBot,
+          kind,
+          payload: params,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        throw new PeerDispatchUnknownError("Control Plane dispatch timed out; outcome unknown and not retried");
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new PeerDispatchUnknownError(`Control Plane dispatch failed; outcome unknown and not retried: ${msg}`);
     }
-    return (parsed.result ?? parsed) as T;
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (res.status === 200) {
+      if (!data || data.ok !== true || data.queued === true || !Object.prototype.hasOwnProperty.call(data, "result")) {
+        throw new PeerDispatchUnknownError("Control Plane returned malformed dispatch success; outcome unknown and not retried");
+      }
+      return data.result as T;
+    }
+    if (res.status === 202) {
+      const id = data && typeof data.id === "string" ? data.id.trim() : "";
+      if (!data || data.ok !== true || data.queued !== true || !id) {
+        throw new PeerDispatchUnknownError("Control Plane returned malformed mailbox receipt; outcome unknown and not retried");
+      }
+      throw new PeerDispatchQueuedError(id);
+    }
+    const reason =
+      data && typeof data.error === "string"
+        ? data.error
+        : data && typeof data.reason === "string"
+          ? data.reason
+          : `HTTP ${res.status}`;
+    if (res.status === 408 || res.status === 504 || (data && data.result_unknown === true)) {
+      throw new PeerDispatchUnknownError(`Control Plane dispatch outcome unknown; not retried: ${reason}`);
+    }
+    throw new PeerDispatchRejectedError(reason, res.status);
+  }
+
+  private bindLocalPeerUuid(method: string, params: Record<string, unknown>): Record<string, unknown> {
+    if (method !== "peer.send_message" && method !== "peer.hc_event") return params;
+    const existing = typeof params.bot_uuid === "string" ? params.bot_uuid.trim() : "";
+    if (existing) return params;
+    const bot = this.resolvePeerBot(String(params.bot_id ?? "").trim());
+    const uuid = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+    if (!uuid) throw new Error(`Bot "${bot.id}" has no UUID on host "${this.hostId}"`);
+    return { ...params, bot_id: bot.id, bot_uuid: uuid };
   }
 
   private resolvePeerBot(botId: string) {
+    const raw = botId.trim();
     const team = this.ctx.team;
-    const bot = botId ? team?.findBotByRef(botId) : team?.getDefaultBot();
-    if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
-    return bot;
+    if (!raw) {
+      const fallback = team?.getDefaultBot();
+      if (!fallback) throw new Error(`No bot specified and no default bot on host "${this.hostId}"`);
+      return fallback;
+    }
+    const bots = team?.listBots() ?? [];
+    const lower = raw.toLowerCase();
+    const exactId = bots.find((b) => b.id === raw || b.id.toLowerCase() === lower);
+    if (exactId) return exactId;
+    const exactUuid = bots.find((b) => b.uuid && b.uuid.trim().toLowerCase() === lower);
+    if (exactUuid) return exactUuid;
+    const matches = bots.filter(
+      (b) => b.name.toLowerCase() === lower || b.aliases?.some((a) => a.toLowerCase() === lower),
+    );
+    if (matches.length === 0) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+    if (matches.length > 1) throw new Error(`Bot reference "${botId}" is ambiguous on host "${this.hostId}"`);
+    return matches[0]!;
+  }
+
+  private assertBotUuid(bot: { id: string; uuid?: string }, params: Record<string, unknown>): void {
+    const provided = typeof params.bot_uuid === "string" ? params.bot_uuid.trim() : "";
+    const actual = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+    if (!provided || !actual || provided.toLowerCase() !== actual.toLowerCase()) {
+      throw new Error(`Bot UUID mismatch for "${bot.id}@${this.hostId}"`);
+    }
   }
 
   async handleIncomingPeerRpc(
@@ -1246,6 +1100,11 @@ export class FederationService extends Service<FederationServiceConfig> {
         const text = String(params.text ?? "").trim();
         const recentContext = String(params.recent_context ?? "").trim();
         const bot = this.resolvePeerBot(botId);
+        const room = await this.getRoom(roomId);
+        const member = `${bot.id}@${this.hostId}`.toLowerCase();
+        if (!room || !room.members.some((m) => m.toLowerCase() === member)) {
+          throw new Error(`Bot "${bot.id}@${this.hostId}" is not a member of room "${roomId}"`);
+        }
         const lifelineKey = `room:fed:${roomId}:${bot.id}`;
         const input = groupInput({
           speaker: fromLabel, text, source: String(params.message_seq ?? ""),
@@ -1265,7 +1124,7 @@ export class FederationService extends Service<FederationServiceConfig> {
             channelId: roomId,
             userId: fromLabel,
             userName: fromLabel,
-            isOwner: true,
+            isOwner: false,
             allowHostToolsInGroup: true,
             input: input + "\nReply concisely as " + bot.name + ". If nothing needs your input, reply [PASS].",
             extraPromptSection: this.ctx.team?.getExtraPromptForBot(bot.id),
@@ -1284,39 +1143,31 @@ export class FederationService extends Service<FederationServiceConfig> {
         });
       }
 
-      case "peer.send":
       case "peer.send_message": {
+        const forbidden = [
+          "goal",
+          "owner_quote",
+          "acceptance_criteria",
+          "constraints",
+          "verify",
+          "delegation_depth",
+          "verify_mode",
+          "inject_as_system_reminder",
+          "system_reminder_source",
+        ];
+        const carried = forbidden.find((key) => Object.prototype.hasOwnProperty.call(params, key));
+        if (carried) {
+          throw new Error(`peer.send_message is a plain message and does not accept "${carried}"`);
+        }
         const botId = String(params.bot_id ?? "").trim();
         const from = String(params.from ?? "peer").trim();
-        const goal = String(params.text ?? params.goal ?? "").trim();
-        const ownerQuote =
-          typeof params.owner_quote === "string" ? params.owner_quote : undefined;
-        const acceptanceCriteria = Array.isArray(params.acceptance_criteria)
-          ? params.acceptance_criteria.map(String).filter(Boolean)
-          : undefined;
-        const constraints = Array.isArray(params.constraints)
-          ? params.constraints.map(String).filter(Boolean)
-          : undefined;
-        const verify = Boolean(params.verify);
-        const delegationDepth = Math.max(1, Number(params.delegation_depth ?? 1));
-        const bot = this.ctx.team?.findBotByRef(botId) ?? this.ctx.team?.getDefaultBot();
-        if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+        const text = String(params.text ?? "").trim();
+        if (!botId) throw new Error("peer.send_message requires an explicit bot_id");
+        if (!text) throw new Error("Message text is required");
+        const bot = this.resolvePeerBot(botId);
+        this.assertBotUuid(bot, params);
         const dmKey = `dm:${bot.id}`;
-        const hasStructured =
-          Boolean(ownerQuote) ||
-          Boolean(acceptanceCriteria?.length) ||
-          Boolean(constraints?.length);
-        const openingInput = hasStructured
-          ? buildDelegationPrompt({
-              from,
-              goal,
-              ownerQuote,
-              acceptanceCriteria,
-              constraints,
-            })
-          : `[Cross-host request from ${from}]\n${goal}`;
-
-        let res = await this.ctx.lifeline.sendTurn({
+        const res = await this.ctx.lifeline.sendTurn({
           lifelineKey: dmKey,
           bot,
           isMainBot: this.ctx.team?.isMainBot(bot.id),
@@ -1325,92 +1176,37 @@ export class FederationService extends Service<FederationServiceConfig> {
           channelId: dmKey,
           userId: from,
           userName: from,
-          isOwner: true,
+          isOwner: false,
           triggerSource: "peer",
-          injectAsSystemReminder: true,
-          systemReminderSource: "delegation",
-          delegationDepth,
-          input: openingInput,
+          input: `[Cross-host message from ${from}]\n${text}`,
           extraPromptSection: this.ctx.team?.getExtraPromptForBot(bot.id),
           disabledTools: this.ctx.team?.getDisabledToolsForBot(bot.id),
           preTurnNotices: this.ctx.team?.consumePendingNotesForBot(bot.id),
         });
-
-        let verification: { passed: boolean; summary: string; retried: boolean } | undefined;
-        if (verify && !res.error && (res.text ?? "").trim()) {
-          const verifyKey = `verify:${bot.id}:${Date.now()}`;
-          const botModelSel = this.ctx.lifeline.getModelSelection(`dm:${bot.id}`);
-          const vRes = await this.ctx.lifeline.sendTurn({
-            lifelineKey: verifyKey,
-            bot,
-            isMainBot: false,
-            isGroup: false,
-            platform: "verify",
-            channelId: verifyKey,
-            userId: "verifier",
-            userName: "Read-only Verifier",
-            isOwner: true,
-            ...(botModelSel?.provider ? { provider: botModelSel.provider } : {}),
-            ...(botModelSel?.model ? { model: botModelSel.model } : {}),
-            triggerSource: "verify",
-            verifyMode: true,
-            delegationDepth: delegationDepth + 1,
-            input: buildVerifierPrompt({
-              goal,
-              ownerQuote,
-              acceptanceCriteria,
-              constraints,
-              workerAddress: `${bot.id}@${this.hostId}`,
-              workerOutput: res.text ?? "",
-            }),
-          });
-          const verdict = parseVerifierVerdict(vRes.text ?? "");
-          if (!verdict.passed) {
-            res = await this.ctx.lifeline.sendTurn({
-              lifelineKey: dmKey,
-              bot,
-              isMainBot: this.ctx.team?.isMainBot(bot.id),
-              isGroup: false,
-              platform: "federation",
-              channelId: dmKey,
-              userId: "verifier",
-              userName: "Verifier Feedback",
-              isOwner: true,
-              triggerSource: "peer",
-              injectAsSystemReminder: true,
-              systemReminderSource: "delegation",
-              delegationDepth,
-              input: `[Verifier rejected your submission — fix these issues and re-verify]\n${verdict.summary}`,
-            });
-            verification = { passed: false, summary: verdict.summary, retried: true };
-          } else {
-            verification = { passed: true, summary: verdict.summary, retried: false };
-          }
-        }
-
         return {
           ok: !res.error,
           bot_id: bot.id,
           bot_name: bot.name,
           host_id: this.hostId,
           text: (res.text ?? "").trim(),
-          ...(verification ? { verification } : {}),
           error: res.error ?? null,
         };
       }
 
       case "peer.memory_inspect": {
         const botId = String(params.bot_id ?? "").trim();
-        const bot = this.ctx.team?.findBotByRef(botId) ?? this.ctx.team?.getDefaultBot();
-        if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+        if (!botId) throw new Error("peer.memory_inspect requires an explicit bot_id");
+        const bot = this.resolvePeerBot(botId);
+        this.assertBotUuid(bot, params);
         const data = this.ctx.megrezMemory?.inspectBotLocalMemory(bot.id) ?? { resident: [], topics: [] };
         return { ok: true, bot_id: bot.id, host_id: this.hostId, memory: data };
       }
 
       case "peer.memory_mutate": {
         const botId = String(params.bot_id ?? "").trim();
-        const bot = this.ctx.team?.findBotByRef(botId) ?? this.ctx.team?.getDefaultBot();
-        if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+        if (!botId) throw new Error("peer.memory_mutate requires an explicit bot_id");
+        const bot = this.resolvePeerBot(botId);
+        this.assertBotUuid(bot, params);
         if (!this.ctx.megrezMemory) throw new Error("Memory service unavailable");
         const result = await this.ctx.megrezMemory.mutateLocalBotMemory(bot.id, params);
         return { ...result, bot_id: bot.id, host_id: this.hostId };
@@ -1424,8 +1220,9 @@ export class FederationService extends Service<FederationServiceConfig> {
             ? params.idempotency_key.trim()
             : undefined;
         const from = String(params.from ?? "hc-events").trim();
-        const bot = this.ctx.team?.findBotByRef(botId) ?? this.ctx.team?.getDefaultBot();
-        if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+        if (!botId) throw new Error("peer.hc_event requires an explicit bot_id");
+        const bot = this.resolvePeerBot(botId);
+        this.assertBotUuid(bot, params);
         if (!input) return { ok: true, deduplicated: true };
         if (!this.ctx.inbox) throw new Error("Inbox service unavailable");
         const res = this.ctx.inbox.enqueue({
@@ -1439,7 +1236,7 @@ export class FederationService extends Service<FederationServiceConfig> {
             channelId: `dm:${bot.id}`,
             userId: "hc-events",
             userName: from,
-            isOwner: true,
+            isOwner: false,
             terminal: typeof params.terminal === "string" ? params.terminal : undefined,
             workId: typeof params.work_id === "string" ? params.work_id : undefined,
             eventKind: typeof params.event_kind === "string" ? params.event_kind : undefined,
@@ -1488,145 +1285,129 @@ export class FederationService extends Service<FederationServiceConfig> {
         15_000,
       );
       return true;
-    } catch {
-      if (this.cpUrl && this.cpToken) {
-        try {
-          const res = await fetch(`${this.cpUrl}/v1/mailbox/send`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${this.cpToken}`,
-            },
-            body: JSON.stringify({
-              target_host: opts.targetHostId,
-              target_bot: opts.targetBotId,
-              kind: "peer_send",
-              payload: {
-                bot_id: opts.targetBotId,
-                from: opts.from,
-                text: opts.input,
-              },
-            }),
-            signal: AbortSignal.timeout(5_000),
-          });
-          return res.ok;
-        } catch {
-          return false;
-        }
-      }
+    } catch (err) {
+      if (err instanceof PeerDispatchQueuedError) return true;
       return false;
     }
   }
 
-  // ── Federated Group Rooms ──
+  // ── Federated Group Rooms (Control Plane authoritative) ──
 
-  listLocalRooms(): FederatedRoomRecord[] {
-    return roomStore.listRooms(this.db);
+  private cpRoomBase(): { url: string; token: string } {
+    if (!this.cpUrl || !this.cpToken) {
+      throw new Error("Control Plane not configured; federated rooms are authoritative on Control Plane");
+    }
+    return { url: this.cpUrl, token: this.cpToken };
   }
 
-  getRoom(roomId: string): FederatedRoomRecord | null {
-    return roomStore.getRoom(this.db, roomId);
+  private async cpRoomRequest<T = Record<string, unknown>>(
+    method: string,
+    pathname: string,
+    body?: Record<string, unknown>,
+  ): Promise<T> {
+    const { url, token } = this.cpRoomBase();
+    let res: Awaited<ReturnType<typeof fetch>>;
+    try {
+      res = await fetch(`${url}${pathname}`, {
+        method,
+        headers: {
+          ...(body ? { "content-type": "application/json" } : {}),
+          authorization: `Bearer ${token}`,
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Control Plane room request ${method} ${pathname} failed: ${msg}`);
+    }
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok || data.ok === false) {
+      throw new Error(String(data.error || data.reason || `Control Plane room request failed (HTTP ${res.status})`));
+    }
+    return data as T;
   }
 
-  createRoom(opts: Record<string, unknown>): FederatedRoomRecord {
-    const rec = roomStore.insertRoom(this.db, this.hostId, roomSettings(opts, undefined, this.hostId));
-    this.emitRoomEvent("room.updated", { room: rec });
-    void this.advertiseLocalHost().catch(() => undefined);
-    return rec;
+  async listLocalRooms(): Promise<FederatedRoomRecord[]> {
+    const data = await this.cpRoomRequest<{ rooms?: FederatedRoomRecord[] }>("GET", "/v1/rooms");
+    return Array.isArray(data.rooms) ? data.rooms : [];
   }
 
-  updateRoom(roomId: string, patch: Record<string, unknown>): FederatedRoomRecord {
-    const existing = this.getRoom(roomId);
+  async getRoom(roomId: string): Promise<FederatedRoomRecord | null> {
+    const rooms = await this.listLocalRooms();
+    return rooms.find((room) => room.id === roomId) ?? null;
+  }
+
+  async createRoom(opts: Record<string, unknown>): Promise<FederatedRoomRecord> {
+    const settings = roomSettings(opts, undefined, this.hostId);
+    const data = await this.cpRoomRequest<{ room?: FederatedRoomRecord }>("POST", "/v1/rooms", settings);
+    if (!data.room) throw new Error("Control Plane did not return the created room");
+    this.emitRoomEvent("room.updated", { room: data.room });
+    return data.room;
+  }
+
+  async updateRoom(roomId: string, patch: Record<string, unknown>): Promise<FederatedRoomRecord> {
+    const existing = await this.getRoom(roomId);
     if (!existing) throw new Error("Room not found: " + roomId);
-    const updated = updateRoom(this.db, "fed_rooms", existing, roomSettings(patch, existing, this.hostId));
-    for (const member of existing.members) {
-      if (!updated.members.includes(member)) this.groupMemory.forget(roomId, member);
-    }
-    this.emitRoomEvent("room.updated", { room: updated });
-    void this.advertiseLocalHost().catch(() => undefined);
-    return updated;
+    const settings = roomSettings(patch, existing, this.hostId);
+    const data = await this.cpRoomRequest<{ room?: FederatedRoomRecord }>(
+      "PATCH",
+      `/v1/rooms/${encodeURIComponent(roomId)}`,
+      settings,
+    );
+    if (!data.room) throw new Error("Control Plane did not return the updated room");
+    this.emitRoomEvent("room.updated", { room: data.room });
+    return data.room;
   }
 
-  deleteRoom(roomId: string): boolean {
-    if (roomStore.deleteRoom(this.db, roomId)) {
-      this.groupMemory.forget(roomId);
-      this.emitRoomEvent("room.deleted", { room_id: roomId });
-      void this.advertiseLocalHost().catch(() => undefined);
-      return true;
-    }
-    return false;
+  async deleteRoom(roomId: string): Promise<boolean> {
+    const data = await this.cpRoomRequest<{ deleted?: boolean }>("DELETE", `/v1/rooms/${encodeURIComponent(roomId)}`);
+    const deleted = Boolean(data.deleted);
+    if (deleted) this.emitRoomEvent("room.deleted", { room_id: roomId });
+    return deleted;
   }
 
-  listRoomMessages(roomId: string, limit = 80): FederatedRoomMessage[] {
-    return roomStore.listMessages(this.db, roomId, limit);
+  async listRoomMessages(roomId: string, limit = 80): Promise<FederatedRoomMessage[]> {
+    const data = await this.cpRoomRequest<{ messages?: FederatedRoomMessage[] }>(
+      "GET",
+      `/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=${Math.max(1, Math.min(500, limit))}`,
+    );
+    return Array.isArray(data.messages) ? data.messages : [];
   }
-
-  private appendRoomMessage(
-    roomId: string,
-    msg: Omit<FederatedRoomMessage, "id" | "roomId" | "seq" | "createdAt">,
-  ): FederatedRoomMessage {
-    if (this.stopped) {
-      return {
-        id: `rmsg-stopped`,
-        roomId,
-        seq: 0,
-        sender: msg.sender,
-        senderName: msg.senderName,
-        senderHost: msg.senderHost,
-        role: msg.role,
-        text: msg.text,
-        createdAt: Date.now(),
-      };
-    }
-    const full = roomStore.appendMessage(this.db, roomId, msg);
-    this.emitRoomEvent("room.message", { room_id: roomId, message: full });
-    return full;
-  }
-
 
   async postToRoom(
     roomId: string,
-    opts: {
-      text: string;
-      sender?: string;
-      senderName?: string;
-      targets?: string[];
-      wait?: boolean;
-    },
-  ): Promise<{ userMessage: FederatedRoomMessage; dispatched: string[]; replies?: FederatedRoomMessage[] }> {
-    const room = this.getRoom(roomId);
-    if (!room) throw new Error(`Room "${roomId}" not found`);
+    opts: { text: string; sender?: string; senderName?: string; targets?: string[]; wait?: boolean },
+  ): Promise<{
+    userMessage: FederatedRoomMessage;
+    dispatched: string[];
+    queued?: string[];
+    replies?: FederatedRoomMessage[];
+  }> {
     const text = String(opts.text ?? "").trim();
     if (!text) throw new Error("Message text is required");
-
-    const targets = resolveRoomTargets(room, text, opts.targets);
-
-    const userMessage = this.appendRoomMessage(roomId, {
-      sender: opts.sender || "owner",
-      senderName: opts.senderName || "Owner",
-      senderHost: this.hostId,
-      role: "user",
+    const data = await this.cpRoomRequest<{
+      userMessage: FederatedRoomMessage;
+      dispatched?: string[];
+      queued?: string[];
+      replies?: FederatedRoomMessage[];
+    }>("POST", `/v1/rooms/${encodeURIComponent(roomId)}/messages`, {
       text,
+      ...(opts.sender ? { sender: opts.sender } : {}),
+      ...(opts.senderName ? { sender_name: opts.senderName } : {}),
+      ...(opts.targets?.length ? { targets: opts.targets } : {}),
+      wait: Boolean(opts.wait),
     });
-
-    const { tasks, replies } = dispatchFederatedRoom(this, {
-      room, roomId, text, userMessage, targets,
-      memory: this.groupMemory,
-      question: this.groupMemory.begin(roomId, "project", {
-        speaker: userMessage.sender, source: String(userMessage.seq), text,
-      }, true),
-      parseAddress: (member) => parseBotAddress(member, this.hostId),
-      stopped: () => this.stopped,
-      emit: (event, payload) => this.emitRoomEvent(event, payload),
-      append: (id, message) => this.appendRoomMessage(id, message),
-      warn: (message) => logger.warn(message),
-    });
-
-    if (opts.wait) {
-      await Promise.all(tasks);
-      return { userMessage, dispatched: targets, replies };
+    this.emitRoomEvent("room.message", { room_id: roomId, message: data.userMessage });
+    for (const reply of data.replies ?? []) {
+      this.emitRoomEvent("room.message", { room_id: roomId, message: reply });
     }
-    return { userMessage, dispatched: targets };
+    return {
+      userMessage: data.userMessage,
+      dispatched: Array.isArray(data.dispatched) ? data.dispatched : [],
+      ...(Array.isArray(data.queued) ? { queued: data.queued } : {}),
+      ...(data.replies ? { replies: data.replies } : {}),
+    };
   }
 
   private async registerFederationTools(): Promise<void> {
@@ -1637,7 +1418,7 @@ export class FederationService extends Service<FederationServiceConfig> {
         name: "federation_list_bots",
         capability: "team-collab",
         description:
-          "List all autonomous Bots across this machine and all herdr-core trusted peer machines (address format: bot@host).",
+          "List all autonomous Bots across this machine and the Control Plane trusted peer directory (address format: bot@host).",
         exposure: "direct",
         defaultActive: false,
         annotations: { readOnlyHint: true, idempotentHint: true },
@@ -1665,22 +1446,15 @@ export class FederationService extends Service<FederationServiceConfig> {
       this.ctx,
     );
 
-    await tools.registerTool<{
-      to: string;
-      message: string;
-      owner_quote?: string;
-      acceptance_criteria?: string[];
-      constraints?: string[];
-      verify?: boolean;
-    }>(
+    await tools.registerTool<{ to: string; message: string }>(
       {
         name: "federation_send",
         capability: "team-collab",
         description:
-          "Send a task or question directly to an autonomous Bot on another trusted host using `bot@host` addressing and receive its reply. Optionally attach verbatim owner_quote, acceptance_criteria, constraints, and verify=true for read-only Verifier review.",
+          "Send a plain message or question to an autonomous Bot on another trusted host using `bot@host` addressing and receive its reply or offline receipt.",
         exposure: "direct",
         defaultActive: false,
-        promptSnippet: "Send a direct cross-host request to another autonomous bot (`bot@host`).",
+        promptSnippet: "Send a plain cross-host message to another autonomous bot (`bot@host`).",
         parameters: {
           type: "object",
           properties: {
@@ -1690,83 +1464,39 @@ export class FederationService extends Service<FederationServiceConfig> {
             },
             message: {
               type: "string",
-              description: "Self-contained request, context, and expected output.",
-            },
-            owner_quote: {
-              type: "string",
-              description: "Verbatim quote of the owner's original request so code preserves it intact.",
-            },
-            acceptance_criteria: {
-              type: "array",
-              items: { type: "string" },
-              description: "Concrete acceptance criteria checked before completion.",
-            },
-            constraints: {
-              type: "array",
-              items: { type: "string" },
-              description: "Explicit constraints or non-goals the worker must obey.",
-            },
-            verify: {
-              type: "boolean",
-              description: "When true, run an isolated read-only Verifier pass on the worker's deliverable.",
+              description: "Plain message text to deliver.",
             },
           },
           required: ["to", "message"],
         },
         execute: async (args, tctx) => {
           const target = parseBotAddress(args.to, this.hostId);
-          const from = `${tctx.botId ?? "bot"}@${this.hostId}`;
+          if (!target.botId) return `Error reaching ${args.to}: target bot is required`;
+          const callerBotId = tctx.botId?.trim();
+          if (!callerBotId) return `Error reaching ${target.canonical}: caller bot is required`;
+          const from = `${callerBotId}@${this.hostId}`;
           const rpcPayload = {
             bot_id: target.botId,
             from,
             text: args.message,
-            delegation_depth: 1,
-            ...(args.owner_quote ? { owner_quote: args.owner_quote } : {}),
-            ...(args.acceptance_criteria?.length
-              ? { acceptance_criteria: args.acceptance_criteria }
-              : {}),
-            ...(args.constraints?.length ? { constraints: args.constraints } : {}),
-            ...(args.verify ? { verify: true } : {}),
           };
           try {
-            const reply = await this.callPeerRpc<{
-              text?: string;
-              error?: string;
-              verification?: { passed: boolean; summary: string; retried: boolean };
-            }>(target.hostId, "peer.send_message", rpcPayload);
+            const reply = await this.callPeerRpc<{ text?: string; error?: string }>(
+              target.hostId,
+              "peer.send_message",
+              rpcPayload,
+            );
             if (reply.error) return `Error from ${target.canonical}: ${reply.error}`;
-            const vLine = reply.verification
-              ? `\n\n[Verifier: ${reply.verification.passed ? "PASS" : "RETRIED"} — ${reply.verification.summary}]`
-              : "";
-            return `[Reply from ${target.canonical}]\n${reply.text ?? "(no output)"}${vLine}`;
+            return `[Reply from ${target.canonical}]\n${reply.text ?? "(no output)"}`;
           } catch (err) {
-            // Octopus offline mailbox fallback: queue on Control Plane so sleeping hosts (e.g. closed MBP) receive it on wake!
-            if (this.cpUrl && this.cpToken) {
-              try {
-                const res = await fetch(`${this.cpUrl}/v1/mailbox/send`, {
-                  method: "POST",
-                  headers: {
-                    "content-type": "application/json",
-                    authorization: `Bearer ${this.cpToken}`,
-                  },
-                  body: JSON.stringify({
-                    target_host: target.hostId,
-                    target_bot: target.botId,
-                    kind: "peer_send",
-                    payload: rpcPayload,
-                  }),
-                  signal: AbortSignal.timeout(5_000),
-                });
-                if (res.ok) {
-                  const data = (await res.json()) as { entry?: { id?: string } };
-                  return `[Queued in cloud mailbox ${data.entry?.id ?? ""} for ${target.canonical}] Host "${target.hostId}" is currently offline/asleep; your message has been persisted and will auto-deliver as soon as it reconnects.`;
-                }
-              } catch {
-                // fall through to original error
-              }
+            if (err instanceof PeerDispatchQueuedError) {
+              return `[Queued in mailbox ${err.id} for ${target.canonical}] Host "${target.hostId}" is offline; your message has been persisted and will auto-deliver when it reconnects.`;
             }
             const msg = err instanceof Error ? err.message : String(err);
-            return `Error reaching ${target.canonical}: ${msg}`;
+            if (err instanceof PeerDispatchUnknownError) {
+              return `Result unknown for ${target.canonical}: ${msg}`;
+            }
+            return `Error from ${target.canonical}: ${msg}`;
           }
         },
       },

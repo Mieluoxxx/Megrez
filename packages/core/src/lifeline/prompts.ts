@@ -25,6 +25,20 @@ export function botProfile(
   return profileLines.join("\n");
 }
 
+function promptIdentity(botId: string, engineId: string, sessionId: string): string {
+  return `${engineId}\u0000${botId}\u0000${sessionId}`;
+}
+
+function scopedKeyEndsWith(key: string, sessionId: string): boolean {
+  return key.endsWith(`\u0000${sessionId}`);
+}
+
+function clearScopedMap<T>(map: Map<string, T>, sessionId: string): void {
+  for (const key of Array.from(map.keys())) {
+    if (scopedKeyEndsWith(key, sessionId)) map.delete(key);
+  }
+}
+
 export class SessionPrompts {
   private bridge?: Context["mizar"]["client"]["ready"];
   private readonly frozenMemory = new Set<string>();
@@ -37,13 +51,15 @@ export class SessionPrompts {
   }>();
 
   resetMemory(sessionId: string) {
-    this.frozenMemory.delete(sessionId);
+    for (const key of Array.from(this.frozenMemory)) {
+      if (scopedKeyEndsWith(key, sessionId)) this.frozenMemory.delete(key);
+    }
   }
 
   clear(sessionId: string) {
-    this.frozenMemory.delete(sessionId);
-    this.snapshots.delete(sessionId);
-    this.hookSections.delete(sessionId);
+    this.resetMemory(sessionId);
+    clearScopedMap(this.snapshots, sessionId);
+    clearScopedMap(this.hookSections, sessionId);
   }
 
   async sync(
@@ -53,6 +69,7 @@ export class SessionPrompts {
     cwd: string,
   ) {
     const { sessionId, req, hookResult } = turn;
+    const identity = promptIdentity(req.bot.id, req.bot.engine ?? "mizar", sessionId);
     const { client } = ctx.mizar;
     if (this.bridge !== client.ready) {
       this.bridge = client.ready;
@@ -60,7 +77,7 @@ export class SessionPrompts {
       this.hookSections.clear();
       this.frozenMemory.clear();
     }
-    const prev = this.snapshots.get(sessionId);
+    const prev = this.snapshots.get(identity);
     const tasks: Promise<unknown>[] = [];
     const set = (id: string, order: number, content: string) => {
       tasks.push(client.setPromptSection({ id, order, content, sessionId }));
@@ -77,10 +94,10 @@ export class SessionPrompts {
       set("identity", 0, profile);
     }
 
-    if (ctx.megrezMemory && !this.frozenMemory.has(sessionId)) {
+    if (ctx.megrezMemory && !this.frozenMemory.has(identity)) {
       const memBlock = ctx.megrezMemory.renderFrozenSnapshot(turn.memoryScope);
       tasks.push(client.setPromptSection({ id: "megrez-memory", order: 80, content: memBlock, sessionId })
-        .then(() => this.frozenMemory.add(sessionId)));
+        .then(() => this.frozenMemory.add(identity)));
     }
 
     const chatCtxContent = req.isGroup
@@ -112,10 +129,10 @@ export class SessionPrompts {
       nextIds.add(id);
       set(id, section.order, section.content);
     }
-    for (const id of this.hookSections.get(sessionId) ?? []) {
+    for (const id of this.hookSections.get(identity) ?? []) {
       if (!nextIds.has(id)) remove(id);
     }
-    this.hookSections.set(sessionId, nextIds);
+    this.hookSections.set(identity, nextIds);
 
     const { disable, enable, signature } = sessionToolPolicy(ctx, turn);
     if (prev?.toolPolicySig !== signature) {
@@ -126,6 +143,6 @@ export class SessionPrompts {
       }));
     }
     await Promise.all(tasks);
-    this.snapshots.set(sessionId, { profileContent, chatCtxContent, toolPolicySig: signature, sections });
+    this.snapshots.set(identity, { profileContent, chatCtxContent, toolPolicySig: signature, sections });
   }
 }

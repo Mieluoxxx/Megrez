@@ -44,9 +44,8 @@ export interface BotTableRow {
 
 export function loadOfflineBots(config: MegrezConfig): BotTableRow[] {
   const botMap = new Map<string, MegrezBotConfig>();
-  for (const b of config.bots ?? []) {
-    botMap.set(b.id, b);
-  }
+  let registryInitialized = false;
+  const persistedBots: MegrezBotConfig[] = [];
 
   const coordPath = resolveOfflineCoordPath(config);
   if (existsSync(coordPath)) {
@@ -59,10 +58,15 @@ export function loadOfflineBots(config: MegrezConfig): BotTableRow[] {
       for (const r of rows) {
         if (!r.config_json) continue;
         try {
-          const persisted = JSON.parse(r.config_json) as MegrezBotConfig;
+          const persisted = JSON.parse(r.config_json) as MegrezBotConfig & {
+            registryInitialized?: boolean;
+          };
+          if (persisted?.registryInitialized === true) {
+            registryInitialized = true;
+            continue;
+          }
           if (!persisted?.id) continue;
-          const base = botMap.get(persisted.id);
-          botMap.set(persisted.id, base ? { ...base, ...persisted } : persisted);
+          persistedBots.push(persisted);
         } catch {
           // ignore corrupt row
         }
@@ -74,25 +78,14 @@ export function loadOfflineBots(config: MegrezConfig): BotTableRow[] {
     }
   }
 
-  if (botMap.size === 0) {
-    botMap.set("chief", {
-      id: "chief",
-      name: "Chief",
-      role: "Chief of Staff",
-    });
-  }
-
-  const mains: string[] = [];
-  for (const id of config.mainBotIds ?? []) {
-    const b = botMap.get(id);
-    if (b && !b.private && !mains.includes(id)) mains.push(id);
-  }
-  if (mains.length === 0) {
-    const preferred =
-      (config.defaultBotId ? botMap.get(config.defaultBotId) : undefined) ??
-      Array.from(botMap.values()).find((b) => !b.private) ??
-      Array.from(botMap.values())[0]!;
-    mains.push(preferred.id);
+  if (registryInitialized || persistedBots.length > 0) {
+    for (const persisted of persistedBots) {
+      botMap.set(persisted.id, persisted);
+    }
+  } else {
+    for (const b of config.bots ?? []) {
+      botMap.set(b.id, b);
+    }
   }
 
   const partMap = new Map<string, number>();
@@ -188,8 +181,8 @@ export function loadOfflineBots(config: MegrezConfig): BotTableRow[] {
       id: b.id,
       name: b.name,
       role: b.role ?? "",
-      profile: b.profile ?? (mains.includes(b.id) ? "main" : "custom"),
-      isMain: mains.includes(b.id),
+      profile: b.profile ?? "custom",
+      isMain: false,
       private: Boolean(b.private),
       status: "offline",
       partNumber: partMap.get(dmKey) ?? 1,
@@ -551,8 +544,8 @@ export function loadOfflineMemory(
     : bots[0];
 
   const empty: MemorySnapshotView = {
-    botId: matchedBot?.id ?? "chief",
-    botName: matchedBot?.name ?? "Chief",
+    botId: matchedBot?.id ?? botRef ?? "",
+    botName: matchedBot?.name ?? botRef ?? "",
     scopeFilter: scopeFilter ?? null,
     includeAll,
     memoryDir,
@@ -643,12 +636,12 @@ export function loadOfflineMemory(
            ORDER BY pinned DESC, scope ASC, topic ASC, version_seq DESC
            LIMIT 100`,
         )
-        .all(now, matchedBot?.id ?? "chief") as typeof rows;
+        .all(now, matchedBot?.id ?? "") as typeof rows;
     }
 
     return {
-      botId: matchedBot?.id ?? "chief",
-      botName: matchedBot?.name ?? "Chief",
+      botId: matchedBot?.id ?? botRef ?? "",
+      botName: matchedBot?.name ?? botRef ?? "",
       scopeFilter: scopeFilter ?? null,
       includeAll,
       memoryDir,
@@ -712,8 +705,8 @@ export function loadOfflineHistory(
           b.name.toLowerCase() === opts.botRef!.toLowerCase(),
       )
     : bots[0];
-  const botId = bot?.id ?? "chief";
-  const botName = bot?.name ?? "Chief";
+  const botId = bot?.id ?? opts.botRef ?? "";
+  const botName = bot?.name ?? opts.botRef ?? "";
   const targetKey = opts.lifelineKey ?? `dm:${botId}`;
   let activePart = bot?.partNumber ?? 1;
   let archivedParts = bot?.archivedParts ?? 0;

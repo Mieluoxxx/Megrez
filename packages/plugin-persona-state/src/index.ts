@@ -1,7 +1,8 @@
 import {
-  EmbeddingInputGuard,
+  accountRoomId,
+  type EmbeddingInputGuard,
+  evaluateInputGuardOnce,
   isDecisionModerationBlocked,
-  isExplicitOwner,
   Logger,
   Schema,
   Service,
@@ -76,6 +77,17 @@ function formatShortDuration(sec: number): string {
   return `${sec}s`;
 }
 
+function resolveAccountRoomId(
+  platform: string | undefined,
+  accountId: string | undefined,
+  channelId: string | undefined,
+): string | null {
+  const p = platform?.trim();
+  const a = accountId?.trim();
+  const c = channelId?.trim();
+  return p && a && c ? accountRoomId(p, a, c) : null;
+}
+
 /**
  * Platform-agnostic RP Persona State Engine (`ctx.personaState`).
  *
@@ -90,7 +102,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
   };
 
   private store!: PersonaStateStore;
-  private inputGuard!: EmbeddingInputGuard;
+  private inputGuard: EmbeddingInputGuard | null = null;
   private wakeup!: SemanticWakeupEngine;
   private weather!: WeatherTracker;
   private energy!: EnergyTracker;
@@ -118,12 +130,23 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
     const reporter = this.ctx.get("health")?.claim("persona-state", this.ctx);
     this.store = new PersonaStateStore(this.config.dbFile);
 
-    const effectiveGuardCfg =
-      this.config.inputGuard ?? this.ctx.root.megrezAgentPolicy?.inputGuard ?? {};
-    this.inputGuard = new EmbeddingInputGuard(effectiveGuardCfg);
-    (
+    if (Object.prototype.hasOwnProperty.call(this.config, "inputGuard")) {
+      throw new Error(
+        "persona-state no longer accepts inputGuard config; configure agent.inputGuard as the independent moderation policy.",
+      );
+    }
+    const effectiveGuardCfg = this.ctx.root.megrezAgentPolicy?.inputGuard ?? {};
+    const rootGuard = (
       this.ctx.root as unknown as { megrezInputGuard?: EmbeddingInputGuard }
-    ).megrezInputGuard = this.inputGuard;
+    ).megrezInputGuard;
+    if (effectiveGuardCfg.enabled) {
+      if (!rootGuard || !rootGuard.enabled) {
+        throw new Error(
+          "persona-state requires an active independent input guard policy for enabled agent.inputGuard; no guard capability is mounted.",
+        );
+      }
+    }
+    this.inputGuard = rootGuard ?? null;
 
     this.energy = new EnergyTracker(
       this.store,
@@ -147,21 +170,43 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
     // Middleware runs after channel enhancers (e.g. snowluma) and before MegrezAgentPlugin fallback
     this.ctx.middleware(async (session, next) => {
       if (session.argv?.command) return next();
+      const incomingSignals = session.evaluateTurnSignals();
+      if (incomingSignals.rejected) return;
+      if (incomingSignals.suppressed) return next();
 
       const policy = this.ctx.root.megrezAgentPolicy ?? {};
       const ext = session as unknown as MegrezSessionExtensions;
       const isDirect = Boolean(session.isDirect);
+      const roomPlatform = session.platform?.trim() ?? "";
+      const roomAccountId = session.selfId?.trim() ?? "";
+      const groupChannelId = (session.guildId || session.channelId || "").trim();
+      const groupRoomId = !isDirect
+        ? resolveAccountRoomId(roomPlatform, roomAccountId, groupChannelId)
+        : null;
+      const directTarget = (session.channelId || session.userId || "").trim();
+      const directRoomId =
+        isDirect && directTarget
+          ? resolveAccountRoomId(
+              roomPlatform,
+              roomAccountId,
+              `dm:${directTarget}`,
+            )
+          : null;
       const route = resolveMessageRoute(this.ctx, session);
       const { rawText } = route;
       let resolved = route.bot ? { bot: route.bot, matchedAlias: route.matchedAlias } : null;
       // If default bot isn't a persona-state bot (e.g. Telegram/multi-bot room), check if a
       // configured persona bot's keyword or active sticky window matches this group message.
-      if ((!resolved || !this.matchesConfiguredBot(resolved.bot)) && !isDirect && this.wakeup.enabled) {
+      if (
+        (!resolved || !this.matchesConfiguredBot(resolved.bot)) &&
+        !isDirect &&
+        groupRoomId &&
+        this.wakeup.enabled
+      ) {
         const team = this.ctx.get("team");
         const candidates = (team?.listBots() ?? []).filter((b) =>
           this.matchesConfiguredBot(b),
         );
-        const roomKey = `${session.platform || "im"}:${session.guildId || session.channelId || "unknown"}`;
         for (const cand of candidates) {
           const otherNames = new Set<string>();
           for (const other of team?.listBots() ?? []) {
@@ -173,7 +218,8 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
           const kws = this.wakeup.resolveKeywords(cand, otherNames, policy.aliases ?? []);
           if (
             findMatchedKeyword(rawText, kws) ||
-            (session.userId && this.wakeup.getActiveSticky(cand.id, roomKey, session.userId))
+            (session.userId &&
+              this.wakeup.getActiveSticky(cand.id, groupRoomId, session.userId))
           ) {
             resolved = { bot: cand, matchedAlias: false };
             break;
@@ -185,12 +231,45 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
       }
 
       const botId = resolved.bot.id;
-      const platform = session.platform || "im";
-      const roomId = isDirect
-        ? `dm:${botId}`
-        : `${platform}:${session.guildId || session.channelId || "unknown"}`;
+      const platform = roomPlatform;
+      const roomId = isDirect ? directRoomId : groupRoomId;
+      if (!roomId) return next();
       const userId = session.userId ?? "";
-      const senderIsOwner = isExplicitOwner(policy.owners, platform, userId);
+      const senderIsOwner = session.verifiedOwner === true;
+      let inputGuardVerdict: InputGuardDecision | undefined;
+      const inputGuard = this.inputGuard;
+      if (
+        !isDirect &&
+        !senderIsOwner &&
+        userId &&
+        rawText &&
+        inputGuard?.enabled
+      ) {
+        inputGuardVerdict = await evaluateInputGuardOnce(
+          inputGuard,
+          session,
+          {
+            roomId,
+            text: rawText,
+            recentGroupLines: ext.megrezRecentGroupLines,
+            recentUserMessages: this.harassment.getRecentMessages(
+              botId,
+              roomId,
+              userId,
+            ),
+          },
+        );
+        if (!inputGuardVerdict.allowed) {
+          logger.info(
+            `[${botId}] InputGuard rejected message in ${roomId} from ${userId} (reason=${inputGuardVerdict.reason}, ${inputGuardVerdict.latencyMs}ms)`,
+          );
+          session.signalTurn({
+            action: "reject",
+            reason: `input-guard:${inputGuardVerdict.reason}`,
+          });
+          return;
+        }
+      }
 
       const nowDate = new Date();
       const nowMs = nowDate.getTime();
@@ -205,7 +284,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
 
       // 00:30–06:30 sleeping gate: group members get 0-token silence; Owner still gets a sleepy response
       if (!isDirect && !senderIsOwner && this.energy.enabled && circadian.isSleeping) {
-        ext.megrezSuppressTurn = true;
+        session.signalTurn({ action: "suppress", reason: "persona-sleeping" });
         return next();
       }
 
@@ -227,12 +306,12 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
             sleepInfo.lastWakeTs,
           );
           if (muteState.muted) {
-            ext.megrezSuppressTurn = true;
+            session.signalTurn({ action: "suppress", reason: "persona-muted" });
             return next();
           }
         }
 
-        const groupPolicy = policy.groupPolicy ?? "mention";
+        const groupPolicy = session.megrezGroupPolicy ?? "mention";
         const { leadingAtOther, quotedSelf } = route;
         const hasOwnImages = (session.elements ?? []).some(
           (el) => el.type === "img",
@@ -244,7 +323,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
           Boolean(session.stripped?.atSelf) ||
           Boolean(session.stripped?.appel) ||
           (quotedSelf && hasOwnImages && !rawText) ||
-          Boolean(ext.megrezBypassMention);
+          Boolean(session.evaluateTurnSignals().wake?.bypassMention);
 
         if (!isHardTrigger) {
           if (leadingAtOther) {
@@ -252,8 +331,10 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
           }
           if (!rawText) {
             if (quotedSelf) {
-              // Bare emoji/sticker quote reply to bot -> suppress cleanly without waking LLM
-              ext.megrezSuppressTurn = true;
+              session.signalTurn({
+                action: "suppress",
+                reason: "persona-bare-quote",
+              });
             }
             return next();
           }
@@ -299,10 +380,6 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
               : matchedKw
                 ? "keyword"
                 : "sticky";
-            const fuseModeration =
-              !senderIsOwner &&
-              this.inputGuard.enabled &&
-              this.inputGuard.engine === "decision";
             const verdict = await this.wakeup.judge({
               reason,
               bot: resolved.bot,
@@ -312,12 +389,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
               rawText,
               quotedBotMessage: quotedSelf ? session.quote?.content : undefined,
               recentGroupLines: ext.megrezRecentGroupLines,
-              recentUserMessages:
-                fuseModeration && userId
-                  ? this.harassment.getRecentMessages(botId, roomId, userId)
-                  : undefined,
               lastBotReply: activeSticky?.lastBotReply,
-              includeModeration: fuseModeration,
             });
 
             if (verdict.moderation) {
@@ -326,9 +398,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
               fusedVerdict = {
                 allowed: !blocked,
                 engine: "decision",
-                reason: blocked
-                  ? `decision_${mod.intent}`
-                  : `decision_${mod.intent}`,
+                reason: `decision_${mod.intent}`,
                 category: mod.intent,
                 intent: mod.intent,
                 intentConfidence: mod.intentConfidence,
@@ -338,27 +408,40 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
               };
             }
 
+            if (fusedVerdict && !fusedVerdict.allowed) {
+              logger.info(
+                `[${botId}] InputGuard hard-rejected fused wakeup in ${roomId} from ${userId} (reason=${fusedVerdict.reason}, ${fusedVerdict.latencyMs}ms)`,
+              );
+              session.signalTurn({
+                action: "reject",
+                reason: `input-guard:${fusedVerdict.reason}`,
+              });
+              return;
+            }
+
             logger.info(
               `[${botId}] Wakeup(${verdict.reason}${matchedKw ? `:${matchedKw}` : ""}) ${roomId} user=${userId} owner=${senderIsOwner} choice=${verdict.choice} prob=${verdict.prob} (th=${verdict.threshold}, ${verdict.latencyMs}ms)${verdict.error ? ` err=${verdict.error}` : ""} -> ${verdict.shouldWake ? "WAKE" : "IGNORE"}`,
             );
 
             if (!verdict.shouldWake) {
-              if (verdict.reason === "keyword" || verdict.reason === "quote") {
-                // Prevent agent-plugin's prefix alias / quotedSelf fallback from waking on rejected turns
-                ext.megrezSuppressTurn = true;
-              } else if (verdict.reason === "sticky" && userId) {
+              session.signalTurn({
+                action: "suppress",
+                reason: `persona-wakeup-ignore:${verdict.reason}`,
+              });
+              if (verdict.reason === "sticky" && userId) {
                 this.wakeup.clearSticky(botId, roomId, userId);
               }
               return next();
             }
 
-            // Promote buffered ambient group context + enforce group rate limit + bind target bot
-            if (ext.megrezPromoteGroupTurn && !ext.megrezPromoteGroupTurn()) {
-              ext.megrezSuppressTurn = true;
-              return next();
+            if (!session.evaluateTurnSignals().wake) {
+              session.signalTurn({
+                action: "wake",
+                reason: `persona:${verdict.reason}`,
+                bypassMention: true,
+                botId,
+              });
             }
-            ext.megrezDefaultBot = botId;
-            ext.megrezBypassMention = true;
           } else {
             if (!quotedSelf && !resolved.matchedAlias && !route.matchedGlobalAlias) {
               return next();
@@ -383,20 +466,26 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
             logger.info(
               `[${botId}] Silently ignoring muted user ${userId} in ${roomId} (${muteState.remainingSec}s remaining)`,
             );
-            return;
+            session.signalTurn({
+              action: "suppress",
+              reason: "persona-muted",
+            });
+            return next();
           }
         }
 
-        let verdict: InputGuardDecision | undefined = fusedVerdict;
-        if (!verdict && this.inputGuard.enabled && rawText) {
-          verdict = await this.inputGuard.evaluate({
-            roomId,
-            text: rawText,
-            recentGroupLines: ext.megrezRecentGroupLines,
-            recentUserMessages: userId
-              ? this.harassment.getRecentMessages(botId, roomId, userId)
-              : undefined,
+        let verdict: InputGuardDecision | undefined =
+          fusedVerdict ?? inputGuardVerdict;
+
+        if (verdict && !verdict.allowed) {
+          logger.info(
+            `[${botId}] InputGuard rejected message in ${roomId} from ${userId} (reason=${verdict.reason}, ${verdict.latencyMs}ms)`,
+          );
+          session.signalTurn({
+            action: "reject",
+            reason: `input-guard:${verdict.reason}`,
           });
+          return;
         }
 
         if (userId && this.harassment.enabled) {
@@ -419,14 +508,13 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
             );
           }
           if (outcome.muted) {
-            return;
+            session.signalTurn({
+              action: "suppress",
+              reason: "persona-muted-stage3",
+            });
+            return next();
           }
           moodNotice = outcome.moodNotice;
-        } else if (verdict && !verdict.allowed) {
-          logger.info(
-            `[${botId}] InputGuard rejected message in ${roomId} from ${userId} (reason=${verdict.reason}, ${verdict.latencyMs}ms)`,
-          );
-          return;
         }
       }
 
@@ -518,8 +606,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
       )
       .action(async ({ session }, actionArg) => {
         if (!session) return;
-        const policy = this.ctx.root.megrezAgentPolicy ?? {};
-        if (!isExplicitOwner(policy.owners, session.platform, session.userId)) {
+        if (session.verifiedOwner !== true) {
           return "仅管理员可查看或重置状态。";
         }
         const bot = resolveDefaultBot(this.ctx, session);
@@ -565,7 +652,14 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
         const stage2Th = this.config.harassmentEscalation?.stage2Threshold ?? 2.5;
         const currentRoomId = session.isDirect
           ? null
-          : `${session.platform || "im"}:${session.guildId || session.channelId || "unknown"}`;
+          : resolveAccountRoomId(
+              session.platform,
+              session.selfId,
+              session.guildId || session.channelId,
+            );
+        if (!session.isDirect && !currentRoomId) {
+          return "缺少账号或群标识，无法查询当前群状态。";
+        }
         const rawActive = this.store.listActiveHarassments(bot.id, now);
         const active = rawActive
           .filter((item) => !currentRoomId || item.roomId === currentRoomId)
@@ -642,7 +736,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
     const botsTag = this.config.bots?.length
       ? this.config.bots.join(",")
       : "non-main";
-    const guardTag = this.inputGuard.enabled ? this.inputGuard.engine : "off";
+    const guardTag = this.inputGuard?.enabled ? this.inputGuard.engine : "off";
     const wakeupTag = this.wakeup.enabled
       ? `decision(sticky=${this.wakeup.stickyEnabled ? `${Math.round(this.wakeup.ownerStickyWindowMs / 1000)}s/${Math.round(this.wakeup.memberStickyWindowMs / 1000)}s` : "off"})`
       : "off";
@@ -656,7 +750,7 @@ export class PersonaStateService extends Service<PersonaStatePluginConfig> {
 
   protected async stop(): Promise<void> {
     this.weather?.stop();
-    this.inputGuard?.close();
+    this.inputGuard = null;
     this.store?.close();
   }
 }
@@ -666,7 +760,6 @@ export const name = "persona-state";
 export const Config: SchemaType<PersonaStatePluginConfig> = Schema.object({
   bots: Schema.array(String),
   dbFile: Schema.string(),
-  inputGuard: Schema.any(),
   wakeup: Schema.any(),
   circadian: Schema.any(),
   calendar: Schema.any(),

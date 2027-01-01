@@ -5,11 +5,17 @@ import { Cron } from "croner";
 import type { Context } from "cordis";
 
 import { expandHomePath, resolveMegrezHome, type MegrezBotConfig } from "./config.js";
-import { isExplicitOwner } from "./agent-plugin.js";
-import { Logger, Service } from "./runtime.js";
+import { Logger, Service, type Bot } from "./runtime.js";
+import {
+  classifyImSendError,
+  imBotAccountId,
+  isImBotConnected,
+  resolveImReplyChannelId,
+} from "./outbox.js";
 import {
   ScheduleStore,
   type ScheduleDeliveryMode,
+  type ScheduleDeliveryStatus,
   type ScheduleKind,
   type ScheduleMisfirePolicy,
   type ScheduleRecord,
@@ -53,6 +59,8 @@ export interface CreateScheduleInput {
   delivery?: ScheduleDeliveryMode;
   platform?: string;
   channelId?: string;
+  accountId?: string;
+  threadId?: string;
   isGroup?: boolean;
   prompt: string;
   misfirePolicy?: ScheduleMisfirePolicy;
@@ -75,6 +83,8 @@ export interface UpdateSchedulePatch {
   delivery?: ScheduleDeliveryMode;
   platform?: string | null;
   channelId?: string | null;
+  accountId?: string | null;
+  threadId?: string | null;
   isGroup?: boolean;
   prompt?: string;
   misfirePolicy?: ScheduleMisfirePolicy;
@@ -102,6 +112,10 @@ interface ScheduleAttempt {
 type RunOutcomeClaim =
   | { kind: "report"; title: string; body: string }
   | { kind: "no_news"; reason: string };
+
+function isScheduleDelivery(value: unknown): value is ScheduleDeliveryMode {
+  return value === "herdr" || value === "im" || value === "silent";
+}
 
 function imTarget(job: Pick<ScheduleRecord, "platform" | "channelId" | "isGroup">) {
   const channel = job.channelId ?? "";
@@ -232,10 +246,10 @@ export function buildScheduledRunPrompt(input: {
       : "This automation has not run before.";
   const deliveryRule =
     job.delivery === "im"
-      ? `Delivery mode is IM (${job.platform ?? "channel"}:${job.channelId ?? "target"}). Put the exact user-facing message in \`schedule_report(title, body)\` — \`body\` will be sent directly to the IM target.`
+      ? `Delivery mode is IM (${job.platform ?? "channel"}:${job.channelId ?? "target"}). Put the exact user-facing message in \`schedule_report(title, body)\` — only that recorded report is sent to the IM target; ordinary assistant text is never delivered.`
       : job.delivery === "silent"
-        ? "Delivery mode is silent. Execute the brief, call `schedule_handoff(notes)` if follow-up context is needed, and call `schedule_no_news()` unless something needs attention."
-        : "Delivery mode is NSHerdr. Call `schedule_report(title, body)` once with a concise summary for the user, or `schedule_no_news()` if nothing is worth reporting.";
+        ? "Delivery mode is silent. Execute the brief, call `schedule_handoff(notes)` if follow-up context is needed, and call `schedule_no_news()` unless something needs attention. Ordinary assistant text is never delivered."
+        : "Delivery mode is NSHerdr. Call `schedule_report(title, body)` once with a concise summary for the user, or `schedule_no_news()` if nothing is worth reporting. Ordinary assistant text is never delivered.";
 
   return [
     `<routine-run id="${job.id}" trigger="${triggerKind}">`,
@@ -420,6 +434,12 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
           };
         }
 
+        if (!ctx.isOwner || ctx.isGroup) {
+          return {
+            extraDisabledTools: ["schedule_report", "schedule_handoff", "schedule_no_news"],
+          };
+        }
+
         // 2. Normal user/DM turn: keep private per-run tools disabled, and inject a compact
         //    <automations_status> prompt section ONLY when this host has enabled or failing jobs.
         const all = this.store.listJobs({ includeDisabled: true });
@@ -508,8 +528,12 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
             runAt: { type: "number", description: "Epoch ms when kind=once" },
             timezone: { type: "string", description: "IANA timezone e.g. Asia/Shanghai" },
             bot: { type: "string", description: "Target bot ID on this host" },
-            sessionMode: { type: "string", enum: ["lifeline", "isolated"] },
             delivery: { type: "string", enum: ["herdr", "im", "silent"] },
+            platform: { type: "string" },
+            channelId: { type: "string" },
+            accountId: { type: "string" },
+            threadId: { type: "string" },
+            isGroup: { type: "boolean" },
             enabled: { type: "boolean" },
             misfirePolicy: { type: "string", enum: ["fire_once", "skip"] },
             timeoutSec: { type: "number" },
@@ -543,8 +567,12 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
             timezone: { type: "string" },
             enabled: { type: "boolean" },
             bot: { type: "string" },
-            sessionMode: { type: "string", enum: ["lifeline", "isolated"] },
             delivery: { type: "string", enum: ["herdr", "im", "silent"] },
+            platform: { type: "string" },
+            channelId: { type: "string" },
+            accountId: { type: "string" },
+            threadId: { type: "string" },
+            isGroup: { type: "boolean" },
             misfirePolicy: { type: "string", enum: ["fire_once", "skip"] },
           },
         },
@@ -629,6 +657,12 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
               isError: true,
             };
           }
+          if (!this.isActiveRun(toolCtx.scheduleRunId)) {
+            return {
+              text: "This scheduled automation run is no longer active.",
+              isError: true,
+            };
+          }
           const title = String(args.title ?? "").trim();
           const body = String(args.body ?? "").trim();
           if (!title || !body) {
@@ -663,10 +697,26 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
             notes: { type: "string", description: "Private context for the next run" },
           },
         },
-        execute: async (args: Record<string, unknown>, toolCtx: { scheduleId?: string }) => {
-          if (!toolCtx.scheduleId) {
+        execute: async (
+          args: Record<string, unknown>,
+          toolCtx: { scheduleId?: string; scheduleRunId?: number },
+        ) => {
+          if (!toolCtx.scheduleId || !toolCtx.scheduleRunId) {
             return {
               text: "schedule_handoff can only be called inside a scheduled automation run.",
+              isError: true,
+            };
+          }
+          if (!this.isActiveRun(toolCtx.scheduleRunId)) {
+            return {
+              text: "This scheduled automation run is no longer active.",
+              isError: true,
+            };
+          }
+          const run = this.store.getRun(toolCtx.scheduleRunId);
+          if (!run || run.jobId !== toolCtx.scheduleId || !this.store.getJob(toolCtx.scheduleId)) {
+            return {
+              text: "schedule_handoff does not match the active scheduled automation run.",
               isError: true,
             };
           }
@@ -691,6 +741,12 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
           if (!toolCtx.scheduleRunId) {
             return {
               text: "schedule_no_news can only be called inside a scheduled automation run.",
+              isError: true,
+            };
+          }
+          if (!this.isActiveRun(toolCtx.scheduleRunId)) {
+            return {
+              text: "This scheduled automation run is no longer active.",
               isError: true,
             };
           }
@@ -726,8 +782,52 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     void this.ctx.federation?.sendControlPlaneHeartbeat().catch(() => undefined);
   }
 
+  private isActiveRun(runId: number): boolean {
+    const run = this.store.getRun(runId);
+    return Boolean(run && run.status === "running");
+  }
+
+  private resolveUniqueBot(ref: string): { id: string; uuid: string } {
+    const q = ref.trim();
+    if (!q) throw new Error("Schedule target bot reference is empty");
+    const team = this.ctx.team;
+    if (!team) throw new Error("Team service unavailable; cannot resolve schedule target bot");
+    const direct = team.getBot(q);
+    const byUuid = direct ? undefined : team.getBotByUuid(q);
+    let bot = direct ?? byUuid;
+    if (!bot) {
+      const lower = q.toLowerCase();
+      const matches = team.listBots().filter((candidate) => {
+        if (candidate.name.trim().toLowerCase() === lower) return true;
+        return (candidate.aliases ?? []).some(
+          (alias) => alias.trim().toLowerCase() === lower,
+        );
+      });
+      if (matches.length > 1) {
+        throw new Error(
+          `Bot reference "${q}" is ambiguous; specify a unique bot id or UUID`,
+        );
+      }
+      bot = matches[0];
+    }
+    if (!bot) throw new Error(`Target bot "${q}" not found`);
+    const uuid = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+    if (!uuid) throw new Error(`Target bot "${bot.id}" has no registered UUID`);
+    return { id: bot.id, uuid };
+  }
+
   createJob(input: CreateScheduleInput): ScheduleSummaryView {
     const now = this.nowFn();
+    const rawSessionMode = (input as { sessionMode?: unknown }).sessionMode;
+    if (
+      rawSessionMode !== undefined &&
+      rawSessionMode !== null &&
+      rawSessionMode !== "isolated"
+    ) {
+      throw new Error(
+        `Unsupported schedule sessionMode "${String(rawSessionMode)}"; scheduled jobs always use isolated sessions`,
+      );
+    }
     const prompt = String(input.prompt ?? "").trim();
     if (!prompt) throw new Error("Automation prompt is required");
 
@@ -748,12 +848,29 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
 
     const enabled = input.enabled !== false;
     const once = Boolean(input.once) || kind === "once";
-    const delivery: ScheduleDeliveryMode =
-      input.delivery === "im" || input.delivery === "silent" ? input.delivery : "herdr";
-    // Always isolate scheduled runs into `schedule:<jobId>` (Eta pattern): never inject fake user prompts into human DM sessions.
+    const rawDelivery = input.delivery === undefined ? "herdr" : input.delivery;
+    if (!isScheduleDelivery(rawDelivery)) {
+      throw new Error(`Invalid schedule delivery: ${String(input.delivery)}`);
+    }
+    const delivery: ScheduleDeliveryMode = rawDelivery;
+    const platform = input.platform?.trim() || null;
+    const channelId = input.channelId?.trim() || null;
+    const accountId = input.accountId?.trim() || null;
+    const threadId = input.threadId?.trim() || null;
+    if (delivery === "im" && (!platform || !channelId)) {
+      throw new Error("IM schedule requires complete platform and channelId");
+    }
     const sessionMode: ScheduleSessionMode = "isolated";
     const misfirePolicy: ScheduleMisfirePolicy =
       input.misfirePolicy === "skip" ? "skip" : "fire_once";
+    const rawBotRef = (input as { bot?: unknown }).bot;
+    if (rawBotRef !== undefined && rawBotRef !== null && typeof rawBotRef !== "string") {
+      throw new Error("Schedule bot reference must be a string");
+    }
+    const explicitBotRef = typeof rawBotRef === "string" ? rawBotRef.trim() : "";
+    const resolvedBot = explicitBotRef ? this.resolveUniqueBot(explicitBotRef) : null;
+    const bot = resolvedBot?.id ?? null;
+    const botUuid = resolvedBot?.uuid ?? null;
 
     const draft: ScheduleRecord = {
       id,
@@ -767,11 +884,14 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       enabled,
       once,
       mode: input.mode === "text" ? "text" : "agent",
-      bot: input.bot?.trim() || null,
+      bot,
+      botUuid,
       sessionMode,
       delivery,
-      platform: input.platform?.trim() || null,
-      channelId: input.channelId?.trim() || null,
+      platform,
+      channelId,
+      accountId,
+      threadId,
       isGroup: Boolean(input.isGroup),
       prompt,
       misfirePolicy,
@@ -803,6 +923,16 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     const existing = this.store.getJob(id);
     if (!existing) throw new Error(`Schedule "${id}" not found`);
     const now = this.nowFn();
+    const rawSessionMode = (patch as { sessionMode?: unknown }).sessionMode;
+    if (
+      rawSessionMode !== undefined &&
+      rawSessionMode !== null &&
+      rawSessionMode !== "isolated"
+    ) {
+      throw new Error(
+        `Unsupported schedule sessionMode "${String(rawSessionMode)}"; scheduled jobs always use isolated sessions`,
+      );
+    }
 
     const kind: ScheduleKind =
       patch.kind === "cron" || patch.kind === "interval" || patch.kind === "once"
@@ -847,6 +977,59 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     const resetCompleted =
       (runAt !== null && runAt !== existing.runAt) ||
       (patch.enabled === true && existing.completedAt !== null);
+    const rawDelivery = patch.delivery === undefined ? existing.delivery : patch.delivery;
+    if (!isScheduleDelivery(rawDelivery)) {
+      throw new Error(`Invalid schedule delivery: ${String(patch.delivery)}`);
+    }
+    const delivery: ScheduleDeliveryMode = rawDelivery;
+    const platform =
+      patch.platform !== undefined
+        ? patch.platform
+          ? String(patch.platform).trim()
+          : null
+        : existing.platform;
+    const channelId =
+      patch.channelId !== undefined
+        ? patch.channelId
+          ? String(patch.channelId).trim()
+          : null
+        : existing.channelId;
+    const accountId =
+      patch.accountId !== undefined
+        ? patch.accountId
+          ? String(patch.accountId).trim()
+          : null
+        : existing.accountId;
+    const threadId =
+      patch.threadId !== undefined
+        ? patch.threadId
+          ? String(patch.threadId).trim()
+          : null
+        : existing.threadId;
+    if (delivery === "im" && (!platform || !channelId)) {
+      throw new Error("IM schedule requires complete platform and channelId");
+    }
+    const rawPatchBot = (patch as { bot?: unknown }).bot;
+    if (
+      rawPatchBot !== undefined &&
+      rawPatchBot !== null &&
+      typeof rawPatchBot !== "string"
+    ) {
+      throw new Error("Schedule bot reference must be a string or null");
+    }
+    let nextBot = existing.bot;
+    let nextBotUuid = existing.botUuid;
+    if (rawPatchBot !== undefined) {
+      const ref = rawPatchBot === null ? "" : String(rawPatchBot).trim();
+      if (!ref) {
+        nextBot = null;
+        nextBotUuid = null;
+      } else {
+        const resolved = this.resolveUniqueBot(ref);
+        nextBot = resolved.id;
+        nextBotUuid = resolved.uuid;
+      }
+    }
 
     const next: ScheduleRecord = {
       ...existing,
@@ -863,29 +1046,14 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       once,
       mode:
         patch.mode === "text" || patch.mode === "agent" ? patch.mode : existing.mode,
-      bot:
-        patch.bot !== undefined
-          ? patch.bot
-            ? String(patch.bot).trim()
-            : null
-          : existing.bot,
+      bot: nextBot,
+      botUuid: nextBotUuid,
       sessionMode: "isolated",
-      delivery:
-        patch.delivery === "herdr" || patch.delivery === "im" || patch.delivery === "silent"
-          ? patch.delivery
-          : existing.delivery,
-      platform:
-        patch.platform !== undefined
-          ? patch.platform
-            ? String(patch.platform).trim()
-            : null
-          : existing.platform,
-      channelId:
-        patch.channelId !== undefined
-          ? patch.channelId
-            ? String(patch.channelId).trim()
-            : null
-          : existing.channelId,
+      delivery,
+      platform,
+      channelId,
+      accountId,
+      threadId,
       isGroup: patch.isGroup !== undefined ? Boolean(patch.isGroup) : existing.isGroup,
       prompt:
         patch.prompt !== undefined
@@ -922,7 +1090,13 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     }
 
     const saved = this.store.upsertJob(next);
-    if (scheduleChanged || !next.enabled || next.bot !== existing.bot || next.prompt !== existing.prompt) {
+    if (
+      scheduleChanged ||
+      !next.enabled ||
+      next.bot !== existing.bot ||
+      next.botUuid !== existing.botUuid ||
+      next.prompt !== existing.prompt
+    ) {
       this.cancelRetry(id);
     }
     this.broadcastJobsUpdated("updated", saved.id);
@@ -1061,20 +1235,174 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     this.timer.unref?.();
   }
 
-  private resolveTargetBot(job: ScheduleRecord): MegrezBotConfig | null {
+  private resolveTargetBotResult(
+    job: ScheduleRecord,
+  ): { bot: MegrezBotConfig | null; error: string | null } {
     const team = this.ctx.team;
+    if (!team) return { bot: null, error: "Team service unavailable" };
     if (job.bot) {
-      const hit = team?.getBot(job.bot);
-      if (hit) return hit;
+      const storedUuid = typeof job.botUuid === "string" ? job.botUuid.trim() : "";
+      if (!storedUuid) {
+        return {
+          bot: null,
+          error: `Target bot "${job.bot}" has no persisted botUuid; cannot confirm target`,
+        };
+      }
+      const bot = team.getBot(job.bot);
+      if (!bot) {
+        return {
+          bot: null,
+          error: `Target bot "${job.bot}" not found on host "${this.getHostId()}"`,
+        };
+      }
+      const currentUuid = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+      if (!currentUuid || currentUuid.toLowerCase() !== storedUuid.toLowerCase()) {
+        return {
+          bot: null,
+          error: `Target bot "${job.bot}" UUID changed or cannot be confirmed; refusing to execute`,
+        };
+      }
+      return { bot, error: null };
     }
-    return team?.getDefaultBot() ?? team?.listBots()[0] ?? null;
+    if (team.listBots().length === 0) {
+      return { bot: null, error: `No bot configured on host "${this.getHostId()}"` };
+    }
+    const defaultBot = team.getDefaultBot();
+    if (!defaultBot) {
+      return {
+        bot: null,
+        error: `No default bot configured on host "${this.getHostId()}"`,
+      };
+    }
+    return { bot: defaultBot, error: null };
+  }
+
+  private resolveTargetBot(job: ScheduleRecord): MegrezBotConfig | null {
+    return this.resolveTargetBotResult(job).bot;
+  }
+
+  private resolveImAdapter(
+    platform: string,
+    accountId: string | null,
+  ): { ok: true; bot: Bot } | { ok: false; error: string } {
+    const connected = (this.ctx.bots ?? []).filter(
+      (b) => b.platform === platform && isImBotConnected(b),
+    );
+    if (accountId) {
+      const hit = connected.find((b) => imBotAccountId(b) === accountId);
+      if (!hit) {
+        return {
+          ok: false,
+          error: `No active connected IM adapter for platform "${platform}" account "${accountId}"`,
+        };
+      }
+      return { ok: true, bot: hit };
+    }
+    if (connected.length === 1) return { ok: true, bot: connected[0]! };
+    if (connected.length === 0) {
+      return {
+        ok: false,
+        error: `No active connected IM adapter for platform "${platform}"`,
+      };
+    }
+    return {
+      ok: false,
+      error: `Multiple active connected IM accounts for platform "${platform}"; specify accountId`,
+    };
+  }
+
+  private async deliverReport(
+    job: ScheduleRecord,
+    runId: number,
+    bot: MegrezBotConfig,
+    title: string,
+    body: string,
+  ): Promise<{
+    deliveryStatus: ScheduleDeliveryStatus | null;
+    deliveryError: string | null;
+  }> {
+    if (job.delivery !== "im") {
+      if (this.ctx.outbox) {
+        await this.ctx.outbox.publish({
+          id: `sched:${job.id}:${runId}`,
+          botId: bot.id,
+          kind: "schedule_report",
+          level: job.delivery === "silent" ? "L0" : "L1",
+          title,
+          body,
+          sourceId: `${job.id}:${runId}`,
+          delivery: job.delivery,
+          platform: job.platform,
+          channelId: job.channelId,
+          accountId: job.accountId,
+          threadId: job.threadId,
+        });
+      }
+      return { deliveryStatus: null, deliveryError: null };
+    }
+    if (!job.platform || !job.channelId) {
+      return {
+        deliveryStatus: "failed",
+        deliveryError: "IM delivery requires complete platform and channelId",
+      };
+    }
+    if (this.ctx.outbox) {
+      const rec = await this.ctx.outbox.publish({
+        id: `sched:${job.id}:${runId}`,
+        botId: bot.id,
+        kind: "schedule_report",
+        level: "L1",
+        title,
+        body,
+        sourceId: `${job.id}:${runId}`,
+        delivery: "im",
+        platform: job.platform,
+        channelId: job.channelId,
+        accountId: job.accountId,
+        threadId: job.threadId,
+      });
+      if (rec.imStatus === "sent") {
+        return { deliveryStatus: "sent", deliveryError: null };
+      }
+      if (rec.imStatus === "failed") {
+        return {
+          deliveryStatus: "failed",
+          deliveryError: rec.imError ?? `IM delivery failed for platform "${job.platform}"`,
+        };
+      }
+      return {
+        deliveryStatus: "unknown",
+        deliveryError:
+          rec.imError ?? `IM delivery outcome unknown for platform "${job.platform}"`,
+      };
+    }
+    const selection = this.resolveImAdapter(job.platform, job.accountId);
+    if (!selection.ok) {
+      return { deliveryStatus: "failed", deliveryError: selection.error };
+    }
+    try {
+      await selection.bot.sendMessage(
+        resolveImReplyChannelId(job.platform, job.channelId, job.threadId),
+        body,
+      );
+      return { deliveryStatus: "sent", deliveryError: null };
+    } catch (err) {
+      const status = classifyImSendError(err);
+      return {
+        deliveryStatus: status,
+        deliveryError: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async runNow(id: string): Promise<{
     ok: boolean;
     status: string;
+    title?: string;
     preview?: string;
     error?: string;
+    deliveryStatus?: ScheduleDeliveryStatus | null;
+    deliveryError?: string | null;
     items: ScheduleSummaryView[];
   }> {
     if (!this.running) throw new Error("Schedule service stopped");
@@ -1111,7 +1439,15 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
   private async runJob(
     jobId: string,
     opts: ScheduleAttempt,
-  ): Promise<{ ok: boolean; status: string; preview?: string; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    status: string;
+    title?: string;
+    preview?: string;
+    error?: string;
+    deliveryStatus?: ScheduleDeliveryStatus | null;
+    deliveryError?: string | null;
+  }> {
     const job = this.store.getJob(jobId);
     if (!job) return { ok: false, status: "error", error: `Schedule "${jobId}" not found` };
 
@@ -1130,14 +1466,21 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     });
     this.broadcastJobsUpdated("running", job.id);
 
-    const bot = this.resolveTargetBot(job);
+    const targetResult = this.resolveTargetBotResult(job);
+    const bot = targetResult.bot;
     if (!bot) {
-      const errMsg = job.bot
-        ? `Target bot "${job.bot}" not found on host "${this.getHostId()}"`
-        : `No bot configured on host "${this.getHostId()}"`;
       return this.settleJobRun(job.id, run.id, {
         status: "error",
-        error: errMsg,
+        error:
+          targetResult.error ?? `Target bot unavailable for schedule "${job.id}"`,
+        attempt: opts.attempt,
+        slotKey: opts.slotKey,
+      });
+    }
+    if (job.delivery === "im" && (!job.platform || !job.channelId)) {
+      return this.settleJobRun(job.id, run.id, {
+        status: "error",
+        error: "IM delivery requires complete platform and channelId",
         attempt: opts.attempt,
         slotKey: opts.slotKey,
       });
@@ -1158,26 +1501,15 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       if (job.mode === "text") {
         clearTimeout(timeoutHandle);
         const textOut = job.prompt.trim();
-        if (job.delivery === "im" && job.platform && job.channelId && textOut) {
-          const adapterBot = this.ctx.bots?.find(
-            (b) => b.platform === job.platform && b.isActive,
-          );
-          if (!adapterBot) {
-            return this.settleJobRun(job.id, run.id, {
-              status: "error",
-              error: `No active IM adapter bot for platform "${job.platform}"`,
-              preview: textOut.slice(0, 600),
-              output: textOut,
-              attempt: opts.attempt,
-              slotKey: opts.slotKey,
-            });
-          }
-          await adapterBot.sendMessage(job.channelId, textOut);
-        }
+        const delivery = textOut
+          ? await this.deliverReport(job, run.id, bot, job.title, textOut)
+          : { deliveryStatus: null, deliveryError: null };
         return this.settleJobRun(job.id, run.id, {
           status: "ok",
           preview: textOut.slice(0, 600),
           output: textOut,
+          deliveryStatus: delivery.deliveryStatus,
+          deliveryError: delivery.deliveryError,
           attempt: opts.attempt,
           slotKey: opts.slotKey,
         });
@@ -1186,18 +1518,20 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       const botModelSel = this.ctx.lifeline.getModelSelection(`dm:${bot.id}`);
       const botEffort = this.ctx.lifeline.getReasoningEffort(`dm:${bot.id}`);
       const target = job.delivery === "im" ? imTarget(job) : null;
+      const replyChannelId =
+        job.delivery === "im" && job.platform && job.channelId
+          ? resolveImReplyChannelId(job.platform, job.channelId, job.threadId)
+          : `schedule:${job.id}`;
       const res = await this.ctx.lifeline.sendTurn({
         lifelineKey,
         bot,
         isMainBot: this.ctx.team?.isMainBot(bot.id) ?? false,
         isGroup: target?.isGroup ?? false,
         platform: job.delivery === "im" && job.platform ? job.platform : "schedule",
-        channelId:
-          job.delivery === "im" && job.channelId ? job.channelId : `schedule:${job.id}`,
+        channelId: replyChannelId,
         userId: "schedule",
         userName: `Automation: ${job.title}`,
-        isOwner: !target || Boolean(target.userId && job.platform &&
-          isExplicitOwner(this.ctx.root.megrezAgentPolicy?.owners, job.platform, target.userId)),
+        isOwner: false,
         input: job.prompt,
         ...(botModelSel?.provider ? { provider: botModelSel.provider } : {}),
         ...(botModelSel?.model ? { model: botModelSel.model } : {}),
@@ -1230,7 +1564,18 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       }
 
       const claim = this.runClaims.get(run.id);
-      if (claim?.kind === "no_news") {
+      if (!claim) {
+        return this.settleJobRun(job.id, run.id, {
+          status: "error",
+          error:
+            "Scheduled run ended without an explicit schedule_report or schedule_no_news",
+          preview: res.text.slice(0, 600),
+          output: res.text,
+          attempt: opts.attempt,
+          slotKey: opts.slotKey,
+        });
+      }
+      if (claim.kind === "no_news") {
         this.runClaims.delete(run.id);
         return this.settleJobRun(job.id, run.id, {
           status: "skipped",
@@ -1241,58 +1586,16 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
         });
       }
 
-      const reportTitle = claim?.kind === "report" ? claim.title : job.title;
-      const reportBody = (claim?.kind === "report" ? claim.body : res.text).trim();
-
-      if (reportBody) {
-        if (this.ctx.outbox) {
-          const outboxRec = await this.ctx.outbox.publish({
-            id: `sched:${job.id}:${run.id}`,
-            botId: bot.id,
-            kind: "schedule_report",
-            level: job.delivery === "silent" ? "L0" : "L1",
-            title: reportTitle,
-            body: reportBody,
-            sourceId: `${job.id}:${run.id}`,
-            delivery: job.delivery,
-            platform: job.platform,
-            channelId: job.channelId,
-          });
-          if (job.delivery === "im" && outboxRec.imStatus === "failed") {
-            return this.settleJobRun(job.id, run.id, {
-              status: "error",
-              error: outboxRec.imError ?? `IM delivery failed for platform "${job.platform}"`,
-              reportTitle,
-              preview: reportBody.slice(0, 600),
-              output: reportBody,
-              attempt: opts.attempt,
-              slotKey: opts.slotKey,
-            });
-          }
-        } else if (job.delivery === "im" && job.platform && job.channelId) {
-          const adapterBot = this.ctx.bots?.find(
-            (b) => b.platform === job.platform && b.isActive,
-          );
-          if (!adapterBot) {
-            return this.settleJobRun(job.id, run.id, {
-              status: "error",
-              error: `No active IM adapter bot for platform "${job.platform}"`,
-              reportTitle,
-              preview: reportBody.slice(0, 600),
-              output: reportBody,
-              attempt: opts.attempt,
-              slotKey: opts.slotKey,
-            });
-          }
-          await adapterBot.sendMessage(job.channelId, reportBody);
-        }
-      }
-
+      const reportTitle = claim.title;
+      const reportBody = claim.body.trim();
+      const delivery = await this.deliverReport(job, run.id, bot, reportTitle, reportBody);
       return this.settleJobRun(job.id, run.id, {
         status: "ok",
         reportTitle,
         preview: reportBody.slice(0, 600),
         output: reportBody,
+        deliveryStatus: delivery.deliveryStatus,
+        deliveryError: delivery.deliveryError,
         attempt: opts.attempt,
         slotKey: opts.slotKey,
       });
@@ -1316,10 +1619,20 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       preview?: string;
       output?: string;
       error?: string;
+      deliveryStatus?: ScheduleDeliveryStatus | null;
+      deliveryError?: string | null;
       attempt: number;
       slotKey: string;
     },
-  ): { ok: boolean; status: string; title?: string; preview?: string; error?: string } {
+  ): {
+    ok: boolean;
+    status: string;
+    title?: string;
+    preview?: string;
+    error?: string;
+    deliveryStatus?: ScheduleDeliveryStatus | null;
+    deliveryError?: string | null;
+  } {
     this.activeJobs.delete(jobId);
     this.runClaims.delete(runId);
 
@@ -1331,6 +1644,8 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       reportTitle: outcome.reportTitle ?? null,
       outputPreview: outcome.preview ?? null,
       output: outcome.output ?? outcome.preview ?? null,
+      deliveryStatus: outcome.deliveryStatus ?? null,
+      deliveryError: outcome.deliveryError ?? null,
     });
 
     const latest = this.store.getJob(jobId);
@@ -1359,19 +1674,25 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
       });
 
       if (lastStatus === "needs_attention" && this.ctx.outbox) {
-        const targetBotId = updated.bot ?? this.ctx.team?.getDefaultBot()?.id ?? "chief";
-        void this.ctx.outbox
-          .publish({
-            id: `sched-alert:${updated.id}:${runId}`,
-            botId: targetBotId,
-            kind: "alert",
-            level: "L2",
-            title: `Automation "${updated.title}" needs attention`,
-            body: `Failed ${failures} times in a row: ${outcome.error ?? "unknown error"}`,
-            sourceId: `${updated.id}:${runId}`,
-            delivery: "herdr",
-          })
-          .catch(() => undefined);
+        const alertTarget = this.resolveTargetBot(updated);
+        if (alertTarget) {
+          void this.ctx.outbox
+            .publish({
+              id: `sched-alert:${updated.id}:${runId}`,
+              botId: alertTarget.id,
+              kind: "alert",
+              level: "L2",
+              title: `Automation "${updated.title}" needs attention`,
+              body: `Failed ${failures} times in a row: ${outcome.error ?? "unknown error"}`,
+              sourceId: `${updated.id}:${runId}`,
+              delivery: "herdr",
+            })
+            .catch(() => undefined);
+        } else {
+          logger.warn(
+            `Skipping schedule alert for "${updated.id}": target bot is unavailable or unconfirmed`,
+          );
+        }
       }
 
       // Schedule bounded exponential backoff retry on error if retries remain.
@@ -1408,12 +1729,16 @@ export class ScheduleService extends Service<ScheduleServiceConfig> {
     this.broadcastJobsUpdated(outcome.status, jobId);
     this.rescheduleClock();
 
+    const deliveryFailed =
+      outcome.deliveryStatus === "failed" || outcome.deliveryStatus === "unknown";
     return {
-      ok: outcome.status !== "error",
+      ok: outcome.status !== "error" && !deliveryFailed,
       status: outcome.status,
       ...(outcome.reportTitle ? { title: outcome.reportTitle } : {}),
       ...(outcome.preview ? { preview: outcome.preview } : {}),
       ...(outcome.error ? { error: outcome.error } : {}),
+      ...(outcome.deliveryStatus ? { deliveryStatus: outcome.deliveryStatus } : {}),
+      ...(outcome.deliveryError ? { deliveryError: outcome.deliveryError } : {}),
     };
   }
 }

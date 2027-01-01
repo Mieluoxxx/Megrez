@@ -1,9 +1,18 @@
 import { channelScope } from "./group-memory/store.js";
 import type { Context } from "cordis";
 
-import type { MemoryScope, MemoryStore } from "./memory.js";
+import {
+  parseDelegatedWorkContext,
+  resolveVisibleMemoryTargets,
+  type MemoryScope,
+  type MemoryStore,
+} from "./memory.js";
 import type { MemoryIndexStore } from "./memory-index.js";
-import type { MemoryService } from "./memory-service.js";
+import {
+  resolveUserMemoryTargetId,
+  type ChiefAuthoritySnapshot,
+  type MemoryService,
+} from "./memory-service.js";
 
 function optionalStr(v: unknown): string | undefined {
   if (typeof v !== "string") return undefined;
@@ -31,6 +40,7 @@ export interface MemoryToolsHost {
       botId?: string;
       userId?: string;
       platform?: string;
+      accountId?: string;
       isGroup?: boolean;
       roomId?: string;
       channelId?: string;
@@ -42,6 +52,53 @@ export interface MemoryToolsHost {
 export async function registerMemoryTools(
   host: MemoryToolsHost,
 ): Promise<void> {
+  const resolveToolUserKey = (
+    tctx: { userId?: string; platform?: string; isOwner?: boolean; accountId?: string },
+    botId: string,
+  ): string =>
+    resolveUserMemoryTargetId(
+      tctx.userId,
+      tctx.platform,
+      tctx.isOwner === true,
+      tctx.accountId,
+      host.ctx.team?.getBot(botId)?.uuid,
+    );
+  const requireBotId = (tctx: { botId?: string }): string | null => {
+    const id = tctx.botId?.trim();
+    return id ? id : null;
+  };
+  const needsChiefAuthority = (
+    auth: { scope: MemoryScope; targetId?: string; remoteBotAddress?: string },
+    actorId: string,
+  ): boolean =>
+    auth.scope === "global"
+    || Boolean(auth.remoteBotAddress)
+    || (auth.scope === "bot" && Boolean(auth.targetId) && auth.targetId !== actorId);
+  const extractChiefAuthority = (
+    tctx: { chiefAuthority?: { uuid?: unknown; epoch?: unknown } | null },
+    required: boolean,
+  ): { ok: true; value: ChiefAuthoritySnapshot | undefined } | { ok: false; error: string } => {
+    const raw = tctx.chiefAuthority;
+    if (raw === undefined || raw === null) {
+      if (required) return { ok: false, error: "Missing chief authority snapshot." };
+      return { ok: true, value: undefined };
+    }
+    const uuid = typeof raw.uuid === "string" ? raw.uuid.trim() : "";
+    const epoch = typeof raw.epoch === "number" ? raw.epoch : Number.NaN;
+    if (!uuid || !Number.isSafeInteger(epoch) || epoch <= 0) {
+      return { ok: false, error: "Invalid chief authority snapshot." };
+    }
+    return { ok: true, value: { uuid, epoch } };
+  };
+  const rejectDelegatedWork = (
+    tctx: { delegatedWorkId?: unknown; delegatedAttemptId?: unknown; lifelineKey?: unknown },
+  ): string | null => {
+    const work = parseDelegatedWorkContext(tctx);
+    if (work.state === "none") return null;
+    return work.state === "invalid"
+      ? "Invalid delegated work context."
+      : "Delegated work memory is isolated and read-only.";
+  };
   await host.ctx.agentTools.registerTool<{
     content: string;
     scope?: string;
@@ -71,9 +128,9 @@ export async function registerMemoryTools(
           },
           scope: {
             type: "string",
-            enum: ["chat", "global", "bot", "channel"],
+            enum: ["global", "bot", "channel"],
             description:
-              "'bot' (default in DM: this Bot's local memory), 'global' (shared cluster/owner memory on Control Plane, Chief-only direct write), or 'channel' (current group chat).",
+              "'bot' (default in owner DM: this Bot's local memory), 'global' (shared cluster/owner memory on Control Plane, Chief-only direct write), or 'channel' (current channel or private DM).",
           },
           target_bot: {
             type: "string",
@@ -101,6 +158,10 @@ export async function registerMemoryTools(
         required: ["content"],
       },
       execute: async (args, tctx) => {
+        const actorId = requireBotId(tctx);
+        if (!actorId) return { text: "Missing trusted bot identity context.", isError: true };
+        const workError = rejectDelegatedWork(tctx);
+        if (workError) return { text: workError, isError: true };
         const auth = host.resolveAuthorizedScope({
           rawScope: args.scope,
           mode: "write",
@@ -110,12 +171,14 @@ export async function registerMemoryTools(
         if (!auth.ok) {
           return { text: auth.error, isError: true };
         }
+        const chiefCheck = extractChiefAuthority(tctx, needsChiefAuthority(auth, actorId));
+        if (!chiefCheck.ok) return { text: chiefCheck.error, isError: true };
         try {
-          if (auth.scope === "room" && auth.targetId) {
+          if (auth.scope === "channel" && auth.targetId && tctx.isGroup) {
             if (auth.targetId.startsWith("fed:")) return { text: "Propose project decisions in the room settings.", isError: true };
-            const scope = channelScope(tctx.botId || "chief", auth.targetId);
+            const scope = channelScope(actorId, auth.targetId);
             const text = String(args.content ?? "").trim();
-            if (!text || text.length > 400 || !host.index.groups.decisions.propose(scope, text, "bot:" + tctx.botId)) {
+            if (!text || text.length > 400 || !host.index.groups.decisions.propose(scope, text, "bot:" + actorId)) {
               return { text: "No new proposal: duplicate, sensitive or invalid content.", isError: true };
             }
             return { text: "Group knowledge proposed, pending human confirmation." };
@@ -128,9 +191,10 @@ export async function registerMemoryTools(
             tags: normalizeTagsArg(args.tags),
             text: String(args.content ?? ""),
             source: tctx.platform ?? "chat",
-            actor: tctx.botId ?? "bot",
+            actor: actorId,
             pinned: Boolean(args.pin),
             until: optionalStr(args.until),
+            chiefAuthority: chiefCheck.value,
           });
           return { text: res.message, isError: !res.ok };
         } catch (err) {
@@ -196,8 +260,20 @@ export async function registerMemoryTools(
         if (tctx.isGroup) {
           return { text: "Cannot propose global memory from inside a group chat.", isError: true };
         }
+        if (tctx.isOwner !== true) {
+          return { text: "Global memory proposals require the owner's private governance context.", isError: true };
+        }
+        const actorId = requireBotId(tctx);
+        if (!actorId) return { text: "Missing trusted bot identity context.", isError: true };
+        const workError = rejectDelegatedWork(tctx);
+        if (workError) return { text: workError, isError: true };
+        try {
+          resolveToolUserKey(tctx, actorId);
+        } catch (err) {
+          return { text: err instanceof Error ? err.message : String(err), isError: true };
+        }
         const localHost = host.ctx.federation?.hostId ?? "local";
-        const fromBot = `${tctx.botId || "bot"}@${localHost}`;
+        const fromBot = `${actorId}@${localHost}`;
         const res = await host.service.proposeEntry({
           fromBot,
           targetScope: "global",
@@ -223,14 +299,14 @@ export async function registerMemoryTools(
     {
       name: "recall",
       description:
-        "Search or list Octopus long-term memories across `owner`, `fleet`, `bot` (or remote `bot@host` for Chief), and `channel` using BM25 + synonym tags.",
+        "Search or list long-term memories across `global`, `bot` (or remote `bot@host` for Chief), and `channel` using BM25 + synonym tags.",
       exposure: "direct",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
       },
-      promptSnippet: "Search or list long-term memories across owner, fleet, and bot scopes.",
+      promptSnippet: "Search or list long-term memories across global, bot, and channel scopes.",
       parameters: {
         type: "object",
         properties: {
@@ -256,12 +332,17 @@ export async function registerMemoryTools(
       execute: async (args, tctx) => {
         const isGroup = Boolean(tctx.isGroup);
         const query = optionalStr(args.query);
-        const rawScope = optionalStr(args.scope)?.toLowerCase() ?? "all";
+        const rawScope = args.scope === undefined ? "all" : String(args.scope).trim().toLowerCase();
         const targetBotRef = optionalStr(args.target_bot);
         const topic = optionalStr(args.topic);
-        const actorId = tctx.botId || "chief";
+        const actorId = requireBotId(tctx);
+        if (!actorId) return { text: "Missing trusted bot identity context.", isError: true };
+        const workContext = parseDelegatedWorkContext(tctx);
+        if (workContext.state === "invalid") {
+          return { text: "Invalid delegated work context.", isError: true };
+        }
 
-        if (targetBotRef) {
+        if (workContext.state === "none" && targetBotRef) {
           const auth = host.resolveAuthorizedScope({
             rawScope: "bot",
             mode: "read",
@@ -269,9 +350,28 @@ export async function registerMemoryTools(
             tctx,
           });
           if (!auth.ok) return { text: auth.error, isError: true };
-          if (auth.remoteBotAddress && host.ctx.federation) {
+          const chiefCheck = extractChiefAuthority(tctx, needsChiefAuthority(auth, actorId));
+          if (!chiefCheck.ok) return { text: chiefCheck.error, isError: true };
+          if (auth.remoteBotAddress) {
+            if (!host.ctx.federation) {
+              return { text: "Federation unavailable for remote bot memory.", isError: true };
+            }
+            if (!host.ctx.federation.hasControlPlane()) {
+              return { text: "Control Plane unavailable for remote bot memory.", isError: true };
+            }
             try {
-              const remote = await host.ctx.federation.proxyRemoteBotMemory(auth.remoteBotAddress, "inspect");
+              const remote = await host.ctx.federation.proxyRemoteBotMemory(
+                auth.remoteBotAddress,
+                "inspect",
+                {},
+                chiefCheck.value,
+              );
+              if (remote.ok !== true) {
+                return {
+                  text: String(remote.reason ?? remote.error ?? "Remote bot memory inspection failed"),
+                  isError: true,
+                };
+              }
               const mem = remote.memory as {
                 resident?: Array<{ text: string; tags?: string[] }>;
                 topics?: Array<{ topic: string; entries: Array<{ text: string; tags?: string[] }> }>;
@@ -312,17 +412,35 @@ export async function registerMemoryTools(
         }
 
         let scopeFilter: MemoryScope | undefined;
-        if (rawScope !== "all") {
-          const auth = host.resolveAuthorizedScope({ rawScope, mode: "read", tctx });
-          if (!auth.ok) return { text: auth.error, isError: true };
-          scopeFilter = auth.scope;
+        let resolvedUserId: string | undefined;
+        if (workContext.state === "valid") {
+          if (isGroup || targetBotRef) {
+            return { text: "Delegated work memory is isolated to the current work.", isError: true };
+          }
+          if (rawScope !== "all" && rawScope !== "channel") {
+            return { text: "Delegated work memory only allows isolated recall.", isError: true };
+          }
+          scopeFilter = rawScope === "channel" ? "channel" : undefined;
+          resolvedUserId = workContext.workKey;
+        } else {
+          if (rawScope !== "all") {
+            const auth = host.resolveAuthorizedScope({ rawScope, mode: "read", tctx });
+            if (!auth.ok) return { text: auth.error, isError: true };
+            scopeFilter = auth.scope;
+          }
+          if (!isGroup) {
+            try {
+              resolvedUserId = resolveToolUserKey(tctx, actorId);
+            } catch (err) {
+              return { text: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          }
         }
-
         if (query) {
           const hits = host.index.searchBm25({
             query,
             botId: actorId,
-            userId: isGroup ? undefined : "owner",
+            userId: resolvedUserId,
             roomId: tctx.roomId ?? tctx.channelId,
             isGroup,
             scope: scopeFilter,
@@ -333,26 +451,29 @@ export async function registerMemoryTools(
           if (hits.length === 0) return "No matching memories found.";
           return hits
             .map((h) => {
-              const sLabel = h.scope === "team" || h.scope === "user" ? "global" : h.scope === "room" ? "channel" : "bot";
-              return `- [${sLabel}${h.topic ? `/${h.topic}` : ""}] ${h.text}`;
+              const tag = h.targetId && h.scope !== "global" ? h.scope + ":" + h.targetId : h.scope;
+              return "- [" + tag + (h.topic ? "/" + h.topic : "") + "] " + h.text;
             })
             .join("\n");
         }
-
         const out: string[] = [];
-        const emitScope = (label: string, s: MemoryScope, tid?: string) => {
-          const data = host.store.listScopeStructured(s, tid);
+        const targets = resolveVisibleMemoryTargets({
+          botId: actorId,
+          userId: resolvedUserId,
+          roomId: tctx.roomId ?? tctx.channelId,
+          isGroup,
+        }).filter((target) => !scopeFilter || target.scope === scopeFilter);
+        for (const target of targets) {
+          const data = host.store.listScopeStructured(target.scope, target.targetId);
+          const label = target.targetId && target.scope !== "global" ? target.scope + ":" + target.targetId : target.scope;
           for (const e of data.resident) {
-            if (!topic) out.push(`- [${label}] ${e.text}`);
+            if (!topic) out.push("- [" + label + "] " + e.text);
           }
           for (const tp of data.topics) {
             if (topic && tp.topic !== topic) continue;
-            for (const e of tp.entries) out.push(`- [${label}/${tp.topic}] ${e.text}`);
+            for (const e of tp.entries) out.push("- [" + label + "/" + tp.topic + "] " + e.text);
           }
-        };
-        if (!isGroup && (!scopeFilter || scopeFilter === "team")) emitScope("global", "team");
-        if (!scopeFilter || scopeFilter === "bot") emitScope("bot", "bot", actorId);
-        if (isGroup && (!scopeFilter || scopeFilter === "room")) emitScope("channel", "room", tctx.roomId ?? tctx.channelId);
+        }
         return out.length > 0 ? out.join("\n") : "No memories stored yet.";
       },
     },
@@ -370,7 +491,7 @@ export async function registerMemoryTools(
     {
       name: "replace_memory",
       description:
-        "Revise an existing memory entry in place when a fact or preference changes. For L1 `owner`/`fleet`, only `chief` can replace directly; other Bots should use `propose_memory(action='replace', ...)`.",
+        "Revise an existing memory entry in place when a fact or preference changes. For `global` memory, only `chief` can replace directly; other Bots should use `propose_memory(action='replace', ...)`.",
       exposure: "direct",
       annotations: {
         readOnlyHint: false,
@@ -385,7 +506,7 @@ export async function registerMemoryTools(
           replacement: { type: "string", description: "New concise single-line text (<= 300 chars)." },
           scope: {
             type: "string",
-            enum: ["chat", "owner", "fleet", "bot", "channel", "user", "team", "room"],
+            enum: ["global", "bot", "channel"],
           },
           target_bot: { type: "string" },
           topic: { type: "string" },
@@ -394,6 +515,10 @@ export async function registerMemoryTools(
         required: ["match", "replacement"],
       },
       execute: async (args, tctx) => {
+        const actorId = requireBotId(tctx);
+        if (!actorId) return { text: "Missing trusted bot identity context.", isError: true };
+        const workError = rejectDelegatedWork(tctx);
+        if (workError) return { text: workError, isError: true };
         const auth = host.resolveAuthorizedScope({
           rawScope: args.scope,
           mode: "write",
@@ -401,22 +526,34 @@ export async function registerMemoryTools(
           tctx,
         });
         if (!auth.ok) return { text: auth.error, isError: true };
-        if (auth.scope === "room") return { text: "Group corrections require human review.", isError: true };
-        const globalScope = auth.scope === "team" || auth.scope === "user" ? "global" : null;
-        if (globalScope && host.ctx.federation?.hasControlPlane()) {
-          const res = await host.ctx.federation.mutateControlPlaneMemory({
-            action: "replace",
-            scope: globalScope,
-            match: String(args.match ?? ""),
-            text: String(args.replacement ?? ""),
-            topic: optionalStr(args.topic),
-            tags: normalizeTagsArg(args.tags),
-            actor: tctx.botId ?? "chief",
-          });
-          return {
-            text: res.ok ? `Replaced L1 ${globalScope} memory (rev=${res.rev}).` : (res.reason || "No matching entry"),
-            isError: !res.ok,
-          };
+        const chiefCheck = extractChiefAuthority(tctx, needsChiefAuthority(auth, actorId));
+        if (!chiefCheck.ok) return { text: chiefCheck.error, isError: true };
+        if (auth.scope === "channel" && tctx.isGroup) return { text: "Group corrections require human review.", isError: true };
+        const globalScope = auth.scope === "global" ? "global" : null;
+        if (globalScope) {
+          if (!host.ctx.federation?.hasControlPlane()) {
+            return { text: "Global memory is owned by the Control Plane and unavailable offline.", isError: true };
+          }
+          try {
+            const res = await host.ctx.federation.mutateControlPlaneMemory(
+              {
+                action: "replace",
+                scope: globalScope,
+                match: String(args.match ?? ""),
+                text: String(args.replacement ?? ""),
+                topic: optionalStr(args.topic),
+                tags: normalizeTagsArg(args.tags),
+                actor: actorId,
+              },
+              chiefCheck.value,
+            );
+            return {
+              text: res.ok ? `Replaced global memory (rev=${res.rev}).` : (res.reason || "No matching entry"),
+              isError: !res.ok,
+            };
+          } catch (err) {
+            return { text: err instanceof Error ? err.message : String(err), isError: true };
+          }
         }
         const del = await host.service.forgetEntry({
           scope: auth.scope,
@@ -424,7 +561,8 @@ export async function registerMemoryTools(
           remoteBotAddress: auth.remoteBotAddress,
           match: String(args.match ?? ""),
           topic: optionalStr(args.topic),
-          actor: tctx.botId ?? "bot",
+          actor: actorId,
+          chiefAuthority: chiefCheck.value,
         });
         const add = await host.service.rememberEntry({
           scope: auth.scope,
@@ -434,7 +572,8 @@ export async function registerMemoryTools(
           topic: optionalStr(args.topic),
           tags: normalizeTagsArg(args.tags),
           source: "replace",
-          actor: tctx.botId ?? "bot",
+          actor: actorId,
+          chiefAuthority: chiefCheck.value,
         });
         return {
           text: add.ok
@@ -456,7 +595,7 @@ export async function registerMemoryTools(
     {
       name: "forget",
       description:
-        "Remove obsolete or invalidated memory entries matching a query or ID. For L1 `owner`/`fleet`, only `chief` can delete directly.",
+        "Remove obsolete or invalidated memory entries matching a query or ID. For `global` memory, only `chief` can delete directly.",
       exposure: "direct",
       annotations: {
         readOnlyHint: false,
@@ -470,7 +609,7 @@ export async function registerMemoryTools(
           query: { type: "string", description: "Substring or ID to forget." },
           scope: {
             type: "string",
-            enum: ["chat", "owner", "fleet", "bot", "channel", "user", "team", "room"],
+            enum: ["global", "bot", "channel"],
           },
           target_bot: { type: "string" },
           topic: { type: "string" },
@@ -478,6 +617,10 @@ export async function registerMemoryTools(
         required: ["query"],
       },
       execute: async (args, tctx) => {
+        const actorId = requireBotId(tctx);
+        if (!actorId) return { text: "Missing trusted bot identity context.", isError: true };
+        const workError = rejectDelegatedWork(tctx);
+        if (workError) return { text: workError, isError: true };
         const auth = host.resolveAuthorizedScope({
           rawScope: args.scope,
           mode: "write",
@@ -485,14 +628,17 @@ export async function registerMemoryTools(
           tctx,
         });
         if (!auth.ok) return { text: auth.error, isError: true };
-        if (auth.scope === "room") return { text: "Retire group knowledge in group settings.", isError: true };
+        const chiefCheck = extractChiefAuthority(tctx, needsChiefAuthority(auth, actorId));
+        if (!chiefCheck.ok) return { text: chiefCheck.error, isError: true };
+        if (auth.scope === "channel" && tctx.isGroup) return { text: "Retire group knowledge in group settings.", isError: true };
         const res = await host.service.forgetEntry({
           scope: auth.scope,
           targetId: auth.targetId,
           remoteBotAddress: auth.remoteBotAddress,
           match: String(args.query ?? ""),
           topic: optionalStr(args.topic),
-          actor: tctx.botId ?? "bot",
+          actor: actorId,
+          chiefAuthority: chiefCheck.value,
         });
         return {
           text: res.ok ? `Removed ${res.removed} memory entry(s).` : (res.reason || "No matching memory found."),
@@ -511,7 +657,7 @@ export async function registerMemoryTools(
     {
       name: "review_proposals",
       description:
-        "Chief-only tool to list, approve, or reject pending L1 (`owner`/`fleet`) memory proposals submitted by tentacle Bots or background review.",
+        "Chief-only tool to list, approve, or reject pending `global` memory proposals submitted by Bots or background review in the owner's private context.",
       exposure: "direct",
       annotations: {
         readOnlyHint: false,
@@ -538,12 +684,38 @@ export async function registerMemoryTools(
         required: ["action"],
       },
       execute: async (args, tctx) => {
-        const actorId = tctx.botId || "chief";
+        if (tctx.isGroup) {
+          return { text: "Global memory proposals cannot be accessed from a group chat.", isError: true };
+        }
+        if (tctx.isOwner !== true) {
+          return { text: "Global memory proposals require the owner's private governance context.", isError: true };
+        }
+        const actorId = requireBotId(tctx);
+        if (!actorId) return { text: "Missing trusted bot identity context.", isError: true };
+        const workError = rejectDelegatedWork(tctx);
+        if (workError) return { text: workError, isError: true };
+        try {
+          resolveToolUserKey(tctx, actorId);
+        } catch (err) {
+          return { text: err instanceof Error ? err.message : String(err), isError: true };
+        }
         if (!host.service.isChiefBot(actorId)) {
           return { text: "Only chief may review global memory proposals.", isError: true };
         }
-        if (host.ctx.federation?.hasControlPlane()) {
-          await host.ctx.federation.syncMemoryFromControlPlane().catch(() => undefined);
+        const chiefCheck = extractChiefAuthority(tctx, true);
+        if (!chiefCheck.ok) return { text: chiefCheck.error, isError: true };
+        const federation = host.ctx.federation;
+        if (!federation?.hasControlPlane()) {
+          return { text: "Control Plane unavailable; global memory proposals require the Control Plane.", isError: true };
+        }
+        let synced: { rev: number } | null;
+        try {
+          synced = await federation.syncMemoryFromControlPlane();
+        } catch (err) {
+          return { text: err instanceof Error ? err.message : String(err), isError: true };
+        }
+        if (!synced) {
+          return { text: "Control Plane unreachable; cannot access global memory proposals.", isError: true };
         }
         if (args.action === "list") {
           const props = host.service.getPendingProposals();
@@ -557,16 +729,21 @@ export async function registerMemoryTools(
         }
         const id = optionalStr(args.id);
         if (!id) return { text: "Proposal id is required.", isError: true };
-        const res = await host.service.reviewProposal(
-          id,
-          args.action,
-          `${actorId}@${host.ctx.federation?.hostId ?? "local"}`,
-          optionalStr(args.reason),
-        );
-        return {
-          text: res.ok ? `Proposal ${id} ${args.action}d.` : (res.reason || "Failed"),
-          isError: !res.ok,
-        };
+        try {
+          const res = await host.service.reviewProposal(
+            id,
+            args.action,
+            `${actorId}@${host.ctx.federation?.hostId ?? "local"}`,
+            optionalStr(args.reason),
+            chiefCheck.value,
+          );
+          return {
+            text: res.ok ? `Proposal ${id} ${args.action}d.` : (res.reason || "Failed"),
+            isError: !res.ok,
+          };
+        } catch (err) {
+          return { text: err instanceof Error ? err.message : String(err), isError: true };
+        }
       },
     },
     host.ctx,

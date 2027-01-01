@@ -26,8 +26,6 @@ interface FleetHostEntry {
   preferredIp?: string | null;
   tcpAddr?: string | null;
   port: number;
-  apiToken?: string | null;
-  token?: string | null;
   bots?: Array<Record<string, unknown>>;
 }
 
@@ -57,6 +55,19 @@ function readJsonFile<T>(filePath: string): T | null {
   } catch {
     return null;
   }
+}
+
+function sanitizeDirectoryValue<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => sanitizeDirectoryValue(item)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (/token$/i.test(key) || key.toLowerCase() === "authorization") continue;
+      out[key] = sanitizeDirectoryValue(entry);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export function readLocalBridgeInfo(): LocalBridgeInfo | null {
@@ -205,23 +216,24 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
         summary?: Record<string, number>;
       }>("/v1/fleet", { timeoutMs: 4_000 });
 
-      const hostTokenByHostId = new Map<string, string>();
-      for (const b of raw.bots ?? []) {
-        const hid = String(b.host ?? "");
-        const tok = typeof b.rpc_token === "string" ? b.rpc_token : "";
-        if (hid && tok && !hostTokenByHostId.has(hid)) hostTokenByHostId.set(hid, tok);
-      }
+      const rawHosts = sanitizeDirectoryValue(
+        Array.isArray(raw.hosts) ? raw.hosts : [],
+      ) as Array<Record<string, unknown>>;
+      const rawBots = sanitizeDirectoryValue(
+        Array.isArray(raw.bots) ? raw.bots : [],
+      ) as Array<Record<string, unknown>>;
+      const rawRooms = sanitizeDirectoryValue(
+        Array.isArray(raw.rooms) ? raw.rooms : [],
+      ) as Array<Record<string, unknown>>;
+      const rawSchedules = sanitizeDirectoryValue(
+        Array.isArray(raw.schedules) ? raw.schedules : [],
+      ) as Array<Record<string, unknown>>;
 
-      const hosts: FleetHostEntry[] = (raw.hosts ?? []).map((h) => {
+      const hosts: FleetHostEntry[] = rawHosts.map((h) => {
         const hostId = String(h.hostId ?? h.host_id ?? "");
         const isLocal = Boolean(local && hostId === local.host_id);
         const port = Number(h.port ?? 7878);
         const ip = isLocal ? "127.0.0.1" : String(h.preferredIp ?? (Array.isArray(h.ips) ? h.ips[0] : "") ?? "");
-        const tok =
-          (isLocal && local?.api_token ? local.api_token : null) ??
-          (typeof h.apiToken === "string" ? h.apiToken : null) ??
-          hostTokenByHostId.get(hostId) ??
-          null;
         return {
           hostId,
           hostname: typeof h.hostname === "string" ? h.hostname : hostId,
@@ -229,25 +241,22 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
           preferredIp: ip || null,
           tcpAddr: ip ? `${ip}:${port}` : null,
           port,
-          apiToken: tok,
-          token: tok,
           bots: Array.isArray(h.bots) ? (h.bots as Array<Record<string, unknown>>) : [],
         };
       });
 
-      const bots = (raw.bots ?? []).map((b) => {
+      const bots = rawBots.map((b) => {
         const hostId = String(b.host ?? "");
         if (local && hostId === local.host_id) {
           return {
             ...b,
             tcp_addr: `127.0.0.1:${local.port}`,
-            rpc_token: local.api_token || b.rpc_token,
           };
         }
         return b;
       });
 
-      const rooms = raw.rooms ?? [];
+      const rooms = rawRooms;
       const botsLive = bots.filter((b) => !b.offline && b.status !== "offline").length;
       const botsWorking = bots.filter((b) => b.status === "working").length;
       return {
@@ -260,7 +269,7 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
         hosts,
         bots,
         rooms,
-        schedules: Array.isArray(raw.schedules) ? raw.schedules : [],
+        schedules: rawSchedules,
         summary: {
           hosts_total: hosts.length,
           hosts_online: hosts.filter((h) => h.online).length,
@@ -294,6 +303,7 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
     const tcpAddr = `127.0.0.1:${local.port}`;
     const bots = (info.bots ?? []).map((b) => ({
       id: b.id,
+      uuid: typeof b.uuid === "string" ? b.uuid : null,
       address: `${b.id}@${hostId}`,
       name: b.name || b.id,
       role: b.role || "",
@@ -307,7 +317,6 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
       protocol_version: "2.0",
       model: b.model ?? null,
       tcp_addr: tcpAddr,
-      rpc_token: local.api_token,
       direct_megrez: true,
       status: b.status === "working" ? "working" : "live",
       offline: false,
@@ -326,9 +335,9 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
           preferredIp: "127.0.0.1",
           tcpAddr,
           port: local.port,
-          apiToken: local.api_token,
-          token: local.api_token,
-          bots: info.bots ?? [],
+          bots: sanitizeDirectoryValue(
+            Array.isArray(info.bots) ? info.bots : [],
+          ) as Array<Record<string, unknown>>,
         },
       ],
       bots,
@@ -387,68 +396,191 @@ function parseTargetRef(ref: string, explicitHost?: string): { botId: string; ho
   return { botId: trimmed, hostId: explicitHost };
 }
 
-async function resolveHostEndpoint(hostId?: string): Promise<{ hostId: string; host: string; port: number; token: string }> {
-  const local = readLocalBridgeInfo();
-  if (!hostId || (local && hostId === local.host_id)) {
-    if (local) {
-      return { hostId: local.host_id, host: "127.0.0.1", port: local.port, token: local.api_token };
+type HostEndpoint =
+  | {
+      transport: "local";
+      hostId: string;
+      host: string;
+      port: number;
+      token: string;
+      botId?: string;
+      botUuid?: string;
     }
+  | {
+      transport: "host-rpc";
+      hostId: string;
+      botId?: string;
+      botUuid?: string;
+    };
+
+type BotEndpoint = HostEndpoint & { botId: string; botUuid: string };
+
+const REMOTE_HOST_RPC_METHODS = new Set([
+  "bot.create",
+  "bot.delete",
+  "bot.inspect",
+  "bot.set_workspace",
+  "bot.rename",
+  "bot.recover",
+  "schedules.list",
+  "schedules.create",
+  "schedules.update",
+  "schedules.run",
+  "schedules.runs",
+  "schedules.delete",
+]);
+
+async function invokeHostRpc<T = Record<string, unknown>>(
+  ep: HostEndpoint,
+  method: string,
+  params: Record<string, unknown> = {},
+  opts?: { timeoutMs?: number },
+): Promise<T> {
+  const isManagedBot = method.startsWith("bot.") && method !== "bot.create";
+  if (ep.transport === "local") {
+    if (isManagedBot && (!ep.botId || !ep.botUuid)) {
+      throw new Error(`Method "${method}" requires an explicit bot id and UUID`);
+    }
+    const requestParams = isManagedBot ? { ...params, expected_bot_uuid: ep.botUuid } : params;
+    return callMegrezBridgeRpc<T>({
+      host: ep.host,
+      port: ep.port,
+      token: ep.token,
+      ...(ep.botId && method.startsWith("bot.") ? { botId: ep.botId } : {}),
+      method,
+      params: requestParams,
+      ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
   }
-  const fleet = await fetchFleetSnapshot();
-  const target = hostId
-    ? fleet.hosts.find((h) => h.hostId === hostId)
-    : fleet.hosts.find((h) => h.hostId === fleet.local_host) ?? fleet.hosts[0];
-  if (!target) {
-    throw new Error(`Host "${hostId}" not found in Megrez fleet (known: ${fleet.hosts.map((h) => h.hostId).join(", ")})`);
+  if (!REMOTE_HOST_RPC_METHODS.has(method)) {
+    throw new Error(`Remote host RPC "${method}" is not permitted by Control Plane`);
   }
-  if (!target.tcpAddr || !target.apiToken) {
-    throw new Error(`Host "${target.hostId}" has no reachable TCP endpoint or API token`);
+  if (isManagedBot && (!ep.botId || !ep.botUuid)) {
+    throw new Error(`Remote ${method} requires an unambiguous bot id and UUID`);
   }
-  const [host, portStr] = target.tcpAddr.split(":");
-  return { hostId: target.hostId, host: host!, port: Number(portStr || target.port || 7878), token: target.apiToken };
+  if (!readControlPlaneConfig()) {
+    throw new Error("Control plane not configured; Owner credential required for remote host management");
+  }
+  const body: Record<string, unknown> = {
+    host_id: ep.hostId,
+    method,
+    params,
+    ...(isManagedBot ? { bot_id: ep.botId, bot_uuid: ep.botUuid } : {}),
+  };
+  const res = await callControlPlaneApi<{ ok?: boolean; result?: T; error?: string }>("/v1/cp/host-rpc", {
+    method: "POST",
+    body,
+    timeoutMs: opts?.timeoutMs ?? 90_000,
+  });
+  if (res.ok !== true || !Object.prototype.hasOwnProperty.call(res, "result")) {
+    throw new Error(res.error || `Control Plane host RPC "${method}" failed`);
+  }
+  return res.result as T;
+}
+
+async function resolveHostEndpoint(hostId?: string): Promise<HostEndpoint> {
+  const local = readLocalBridgeInfo();
+  const cleanHost = hostId?.trim().toLowerCase();
+  if (!cleanHost || (local && cleanHost === local.host_id.trim().toLowerCase())) {
+    if (!local) throw new Error("Local bridge is not available; cannot manage the local host without ~/.megrez/herdr-bridge.json");
+    return { transport: "local", hostId: local.host_id, host: "127.0.0.1", port: local.port, token: local.api_token };
+  }
+  return { transport: "host-rpc", hostId: cleanHost };
 }
 
 async function resolveBotTarget(ref: string, explicitHost?: string) {
   const parsed = parseTargetRef(ref, explicitHost);
+  const local = readLocalBridgeInfo();
+  if (parsed.hostId && local && parsed.hostId.trim().toLowerCase() === local.host_id.trim().toLowerCase()) {
+    return { parsed, match: undefined };
+  }
   const fleet = await fetchFleetSnapshot();
   let match: Record<string, unknown> | undefined;
   if (parsed.hostId) {
-    match = fleet.bots.find((b) => b.id === parsed.botId && b.host === parsed.hostId);
+    const wantedHost = parsed.hostId.trim().toLowerCase();
+    match = fleet.bots.find(
+      (b) => String(b.id) === parsed.botId && String(b.host ?? "").trim().toLowerCase() === wantedHost,
+    );
   } else {
     const candidates = fleet.bots.filter((b) => b.id === parsed.botId || b.address === parsed.botId);
     if (candidates.length === 1) {
       match = candidates[0];
     } else if (candidates.length > 1) {
-      match = candidates.find((b) => b.host === fleet.local_host) ?? candidates[0];
+      const addresses = candidates
+        .map((b) => String(b.address ?? `${String(b.id)}@${String(b.host ?? "")}`))
+        .join(", ");
+      throw new Error(`Bot "${ref}" is ambiguous (${addresses}); use bot@host`);
     }
   }
   return { parsed, match };
 }
 
-async function resolveBotEndpoint(ref: string, explicitHost?: string) {
+async function resolveBotEndpoint(ref: string, explicitHost?: string): Promise<BotEndpoint> {
   return directBotEndpoint(await resolveBotTarget(ref, explicitHost));
 }
 
-async function directBotEndpoint({ parsed, match }: Awaited<ReturnType<typeof resolveBotTarget>>) {
+async function directBotEndpoint({ parsed, match }: Awaited<ReturnType<typeof resolveBotTarget>>): Promise<BotEndpoint> {
+  const local = readLocalBridgeInfo();
+  const localHostId = local?.host_id.trim().toLowerCase();
+  const hostId = (match
+    ? String(match.host ?? parsed.hostId ?? "").trim()
+    : parsed.hostId?.trim() ?? ""
+  ).toLowerCase();
+  if (!hostId || hostId === localHostId) {
+    if (!local) throw new Error("Local bridge is not available; cannot manage a bot without ~/.megrez/herdr-bridge.json");
+    const botId = match ? String(match.id) : parsed.botId;
+    const resolved = await resolveLocalBotForSend(local, botId);
+    return {
+      transport: "local",
+      hostId: local.host_id,
+      host: "127.0.0.1",
+      port: local.port,
+      token: local.api_token,
+      botId: resolved.id,
+      botUuid: resolved.uuid,
+    };
+  }
   if (!match) {
-    const ep = await resolveHostEndpoint(parsed.hostId);
-    return { botId: parsed.botId, ...ep };
+    if (!readControlPlaneConfig()) {
+      throw new Error("Control plane not configured; Owner credential required for remote host management");
+    }
+    throw new Error(`Bot "${parsed.botId}@${hostId}" not found in the Control Plane directory`);
   }
-  const hostId = String(match.host);
-  const tcpAddr = String(match.tcp_addr ?? "");
-  const token = String(match.rpc_token ?? "");
-  if (!tcpAddr || !token) {
-    const ep = await resolveHostEndpoint(hostId);
-    return { botId: String(match.id), ...ep };
+  const botId = String(match.id ?? "").trim();
+  const botUuid = typeof match.uuid === "string" ? match.uuid.trim() : "";
+  if (!botId || !botUuid) {
+    throw new Error(`Bot "${parsed.botId}@${hostId}" has no UUID in the Control Plane directory`);
   }
-  const [host, portStr] = tcpAddr.split(":");
-  return {
-    botId: String(match.id),
-    hostId,
-    host: host!,
-    port: Number(portStr || 7878),
-    token,
-  };
+  return { transport: "host-rpc", hostId, botId, botUuid };
+}
+
+async function resolveLocalBotForSend(
+  local: LocalBridgeInfo,
+  botId: string,
+): Promise<{ id: string; uuid: string }> {
+  const info = await callMegrezBridgeRpc<{
+    host_id?: string;
+    bots?: Array<Record<string, unknown>>;
+  }>({
+    host: "127.0.0.1",
+    port: local.port,
+    token: local.api_token,
+    method: "host.info",
+    timeoutMs: 5_000,
+  });
+  const wanted = botId.trim().toLowerCase();
+  const matches = (info.bots ?? []).filter((b) => {
+    const id = String(b.id ?? "").trim().toLowerCase();
+    const address = typeof b.address === "string" ? b.address.trim().toLowerCase() : "";
+    return id === wanted || address === wanted;
+  });
+  if (matches.length === 0) throw new Error(`Bot "${botId}" not found on local host "${local.host_id}"`);
+  if (matches.length > 1) throw new Error(`Bot "${botId}" is ambiguous on local host "${local.host_id}"`);
+  const bot = matches[0]!;
+  const id = String(bot.id ?? "").trim();
+  const uuid = typeof bot.uuid === "string" ? bot.uuid.trim() : "";
+  if (!id || !uuid) throw new Error(`Bot "${botId}@${local.host_id}" has no UUID; refusing to send`);
+  return { id, uuid };
 }
 
 export async function runFleetCommand(argv: string[]): Promise<void> {
@@ -487,7 +619,7 @@ Subcommands:
   ls [--json]
   add <id> [--host <host>] [--engine mizar|agy] [--name <name>] [--cwd <dir>] [--role <role>] [--profile <p>] [--provider <p>] [--model <m>] [--json]
   rm <bot[@host]> [--host <host>] [--json]
-  send <bot[@host]> "<message>" [--from <sender>] [--json]
+  send <bot[@host]> "<message>" [--json]
   inspect <bot[@host]> [--json]
   set-cwd <bot[@host]> <dir|default> [--json]
   rename <bot[@host]> "<name>" [--json]
@@ -505,21 +637,15 @@ Subcommands:
     const { botId, hostId } = parseTargetRef(rawId, typeof flags.host === "string" ? flags.host : undefined);
     const ep = await resolveHostEndpoint(hostId);
     const engine = typeof flags.engine === "string" && flags.engine.toLowerCase() === "agy" ? "agy" : "mizar";
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "bot.create",
-      params: {
-        id: botId,
-        name: typeof flags.name === "string" ? flags.name : botId,
-        engine,
-        ...(typeof flags.role === "string" ? { role: flags.role } : {}),
-        ...(typeof flags.profile === "string" ? { profile: flags.profile } : {}),
-        ...(typeof flags.cwd === "string" ? { cwd: flags.cwd } : {}),
-        ...(typeof flags.provider === "string" ? { provider: flags.provider } : {}),
-        ...(typeof flags.model === "string" ? { model: flags.model } : {}),
-      },
+    const res = await invokeHostRpc(ep, "bot.create", {
+      id: botId,
+      name: typeof flags.name === "string" ? flags.name : botId,
+      engine,
+      ...(typeof flags.role === "string" ? { role: flags.role } : {}),
+      ...(typeof flags.profile === "string" ? { profile: flags.profile } : {}),
+      ...(typeof flags.cwd === "string" ? { cwd: flags.cwd } : {}),
+      ...(typeof flags.provider === "string" ? { provider: flags.provider } : {}),
+      ...(typeof flags.model === "string" ? { model: flags.model } : {}),
     });
     if (flags.json) console.log(JSON.stringify({ ...res, host: ep.hostId }, null, 2));
     else console.log(`Created ${botId}@${ep.hostId} (engine=${engine})`);
@@ -530,13 +656,7 @@ Subcommands:
     const rawRef = positional[0];
     if (!rawRef) throw new Error("Usage: megrez bot rm <bot[@host]> [--host <h>]");
     const ep = await resolveBotEndpoint(rawRef, typeof flags.host === "string" ? flags.host : undefined);
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "bot.delete",
-      params: { id: ep.botId },
-    });
+    const res = await invokeHostRpc(ep, "bot.delete", { id: ep.botId });
     if (flags.json) console.log(JSON.stringify({ ...res, id: ep.botId, host: ep.hostId }, null, 2));
     else console.log(`Removed ${ep.botId}@${ep.hostId}`);
     return;
@@ -546,34 +666,81 @@ Subcommands:
     const rawRef = positional[0];
     const message = positional.slice(1).join(" ").trim();
     if (!rawRef || !message) throw new Error('Usage: megrez bot send <bot[@host]> "<message>"');
-    const target = await resolveBotTarget(rawRef, typeof flags.host === "string" ? flags.host : undefined);
-    const from = typeof flags.from === "string" ? flags.from : "owner";
-    if (target.match?.offline) {
-      const { host, id } = target.match;
-      const queued = await callControlPlaneApi("/v1/mailbox/send", {
-        method: "POST",
-        body: {
-          target_host: host,
-          target_bot: id,
-          from,
+    if (flags.from !== undefined) {
+      throw new Error("--from is not allowed; sender identity is bound by the transport");
+    }
+    const parsed = parseTargetRef(rawRef, typeof flags.host === "string" ? flags.host : undefined);
+    const local = readLocalBridgeInfo();
+    const localHostId = local?.host_id?.trim().toLowerCase();
+
+    const sendLocalDirect = async (botId: string) => {
+      if (!local) throw new Error(`Local bridge is not available; cannot send directly to "${botId}"`);
+      const bot = await resolveLocalBotForSend(local, botId);
+      const res = await callMegrezBridgeRpc<{ ok?: boolean; text?: string; error?: string }>({
+        host: "127.0.0.1",
+        port: local.port,
+        token: local.api_token,
+        method: "peer.send_message",
+        params: {
+          bot_id: bot.id,
+          bot_uuid: bot.uuid,
+          from: `cli@${local.host_id}`,
           text: message,
         },
+        timeoutMs: 180_000,
       });
-      if (flags.json) console.log(JSON.stringify({ ok: true, queued: true, ...queued }, null, 2));
-      else console.log(`Host ${host} is offline; queued in control-plane mailbox for ${id}@${host}`);
+      if (flags.json) console.log(JSON.stringify(res, null, 2));
+      else console.log(res.text || JSON.stringify(res));
+    };
+
+    if (parsed.hostId && localHostId && parsed.hostId.trim().toLowerCase() === localHostId) {
+      await sendLocalDirect(parsed.botId);
       return;
     }
-    const ep = await directBotEndpoint(target);
-    const res = await callMegrezBridgeRpc<{ text?: string; error?: string }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "peer.send_message",
-      params: { bot_id: ep.botId, from, text: message },
+    if (parsed.hostId && parsed.hostId.trim().toLowerCase() !== localHostId && !readControlPlaneConfig()) {
+      throw new Error("Control plane not configured; remote bot send requires an authenticated Owner credential");
+    }
+
+    const target = await resolveBotTarget(rawRef, typeof flags.host === "string" ? flags.host : undefined);
+    if (!target.match) {
+      if (local && (!target.parsed.hostId || target.parsed.hostId.trim().toLowerCase() === localHostId)) {
+        await sendLocalDirect(target.parsed.botId);
+        return;
+      }
+      if (!readControlPlaneConfig()) {
+        throw new Error("Control plane not configured; remote bot send requires an authenticated Owner credential");
+      }
+      throw new Error(`Bot "${rawRef}" not found in the Megrez fleet directory`);
+    }
+    const hostId = String(target.match.host ?? target.parsed.hostId ?? "").trim();
+    if (local && localHostId && hostId.toLowerCase() === localHostId) {
+      await sendLocalDirect(String(target.match.id));
+      return;
+    }
+    const uuid = typeof target.match.uuid === "string" ? target.match.uuid.trim() : "";
+    if (!hostId || !uuid) {
+      throw new Error(`Bot "${rawRef}" has no unambiguous host and UUID in the Control Plane directory; refusing to send`);
+    }
+    const address =
+      typeof target.match.address === "string" && target.match.address.trim()
+        ? target.match.address.trim()
+        : `${String(target.match.id)}@${hostId}`;
+    const res = await callControlPlaneApi<{
+      ok?: boolean;
+      reply?: string;
+      queued?: boolean;
+      error?: string;
+    }>(`/v1/bots/${encodeURIComponent(address)}/turn`, {
+      method: "POST",
+      body: { text: message, bot_uuid: uuid },
       timeoutMs: 180_000,
     });
+    if (res.ok === false || res.error) {
+      throw new Error(res.error || `Control Plane rejected message for ${address}`);
+    }
     if (flags.json) console.log(JSON.stringify(res, null, 2));
-    else console.log(res.text || JSON.stringify(res));
+    else if (res.queued) console.log(`Host ${hostId} is offline; queued in control-plane mailbox for ${address}`);
+    else console.log(res.reply || JSON.stringify(res));
     return;
   }
 
@@ -581,7 +748,7 @@ Subcommands:
     const rawRef = positional[0];
     if (!rawRef) throw new Error("Usage: megrez bot inspect <bot[@host]> [--json]");
     const ep = await resolveBotEndpoint(rawRef, typeof flags.host === "string" ? flags.host : undefined);
-    const res = await callMegrezBridgeRpc<{
+    const res = await invokeHostRpc<{
       id: string;
       uuid?: string | null;
       name: string;
@@ -600,14 +767,7 @@ Subcommands:
       hook_path: string;
       hook_text: string;
       skills: Array<{ name: string; description: string; source?: string; path: string }>;
-    }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      botId: ep.botId,
-      method: "bot.inspect",
-      params: {},
-    });
+    }>(ep, "bot.inspect", {});
     if (flags.json) {
       console.log(JSON.stringify(res, null, 2));
       return;
@@ -636,14 +796,7 @@ Subcommands:
     const dir = positional[1];
     if (!rawRef || !dir) throw new Error("Usage: megrez bot set-cwd <bot[@host]> <dir|default>");
     const ep = await resolveBotEndpoint(rawRef, typeof flags.host === "string" ? flags.host : undefined);
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      botId: ep.botId,
-      method: "bot.set_workspace",
-      params: { cwd: dir },
-    });
+    const res = await invokeHostRpc(ep, "bot.set_workspace", { cwd: dir });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Updated workspace for ${ep.botId}@${ep.hostId}: ${(res as { cwd?: string }).cwd ?? dir}`);
     return;
@@ -654,14 +807,7 @@ Subcommands:
     const name = positional.slice(1).join(" ").trim();
     if (!rawRef || !name) throw new Error('Usage: megrez bot rename <bot[@host]> "<name>"');
     const ep = await resolveBotEndpoint(rawRef, typeof flags.host === "string" ? flags.host : undefined);
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      botId: ep.botId,
-      method: "bot.rename",
-      params: { name },
-    });
+    const res = await invokeHostRpc(ep, "bot.rename", { name });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Renamed ${ep.botId}@${ep.hostId} -> ${name}`);
     return;
@@ -672,14 +818,7 @@ Subcommands:
     if (!rawRef) throw new Error("Usage: megrez bot recover <bot[@host]> [--level restart|reset_session|full_reset]");
     const ep = await resolveBotEndpoint(rawRef, typeof flags.host === "string" ? flags.host : undefined);
     const level = typeof flags.level === "string" ? flags.level : "restart";
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      botId: ep.botId,
-      method: "bot.recover",
-      params: { level },
-    });
+    const res = await invokeHostRpc(ep, "bot.recover", { level });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Recovered ${ep.botId}@${ep.hostId} (level=${level})`);
     return;
@@ -779,12 +918,8 @@ Subcommands:
   if (sub === "ls" || sub === "list") {
     if (hostFlag) {
       const ep = await resolveHostEndpoint(hostFlag);
-      const res = await callMegrezBridgeRpc<{ items?: Array<Record<string, unknown>> }>({
-        host: ep.host,
-        port: ep.port,
-        token: ep.token,
-        method: "schedules.list",
-        params: { all: true },
+      const res = await invokeHostRpc<{ items?: Array<Record<string, unknown>> }>(ep, "schedules.list", {
+        all: true,
       });
       const items = res.items ?? [];
       if (flags.json) {
@@ -805,24 +940,32 @@ Subcommands:
 
     const snap = await fetchFleetSnapshot();
     const allItems: Array<Record<string, unknown>> = [];
-    for (const h of snap.hosts) {
-      if (!h.online || !h.tcpAddr || !h.token) continue;
-      const [hHost, hPort] = h.tcpAddr.split(":");
-      try {
-        const res = await callMegrezBridgeRpc<{ items?: Array<Record<string, unknown>> }>({
-          host: hHost!,
-          port: Number(hPort || 7878),
-          token: h.token,
-          method: "schedules.list",
-          params: { all: true },
-          timeoutMs: 5_000,
-        });
-        for (const item of res.items ?? []) {
-          allItems.push({ ...item, hostId: item.hostId ?? h.hostId });
-        }
-      } catch {
-        // skip unreachable host
+    const local = readLocalBridgeInfo();
+    if (local) {
+      const res = await callMegrezBridgeRpc<{ items?: Array<Record<string, unknown>> }>({
+        host: "127.0.0.1",
+        port: local.port,
+        token: local.api_token,
+        method: "schedules.list",
+        params: { all: true },
+        timeoutMs: 5_000,
+      });
+      for (const item of res.items ?? []) {
+        allItems.push({ ...item, hostId: item.hostId ?? local.host_id });
       }
+    }
+    for (const item of snap.schedules ?? []) {
+      const hid = String(item.hostId ?? "");
+      if (local && hid.toLowerCase() === local.host_id.toLowerCase()) continue;
+      allItems.push(item);
+    }
+    const remoteHosts = snap.hosts.filter(
+      (h) => h.online && (!local || h.hostId.toLowerCase() !== local.host_id.toLowerCase()),
+    );
+    if (remoteHosts.length > 0 && !Array.isArray(snap.schedules)) {
+      throw new Error(
+        `Remote schedule listing requires explicit host credentials for: ${remoteHosts.map((h) => h.hostId).join(", ")}`,
+      );
     }
     if (flags.json) {
       console.log(JSON.stringify({ items: allItems }, null, 2));
@@ -863,23 +1006,17 @@ Subcommands:
         : runAt !== undefined
           ? "once"
           : "cron";
-    const res = await callMegrezBridgeRpc<{ item?: Record<string, unknown> }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "schedules.create",
-      params: {
-        title,
-        prompt,
-        kind,
-        ...(cron ? { cron } : {}),
-        ...(intervalSec !== undefined ? { intervalSec } : {}),
-        ...(runAt !== undefined ? { runAt } : {}),
-        ...(typeof flags.bot === "string" ? { bot: flags.bot } : {}),
-        ...(typeof flags.tz === "string" ? { timezone: flags.tz } : {}),
-        ...(typeof flags.mode === "string" ? { sessionMode: flags.mode } : {}),
-        ...(typeof flags.delivery === "string" ? { delivery: flags.delivery } : {}),
-      },
+    const res = await invokeHostRpc<{ item?: Record<string, unknown> }>(ep, "schedules.create", {
+      title,
+      prompt,
+      kind,
+      ...(cron ? { cron } : {}),
+      ...(intervalSec !== undefined ? { intervalSec } : {}),
+      ...(runAt !== undefined ? { runAt } : {}),
+      ...(typeof flags.bot === "string" ? { bot: flags.bot } : {}),
+      ...(typeof flags.tz === "string" ? { timezone: flags.tz } : {}),
+      ...(typeof flags.mode === "string" ? { sessionMode: flags.mode } : {}),
+      ...(typeof flags.delivery === "string" ? { delivery: flags.delivery } : {}),
     });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Created schedule ${res.item?.id ?? title} on ${ep.hostId}`);
@@ -889,13 +1026,7 @@ Subcommands:
   if (sub === "pause" || sub === "resume") {
     const id = positional[0];
     if (!id) throw new Error(`Usage: megrez schedule ${sub} <id> [--host <host>]`);
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "schedules.update",
-      params: { id, enabled: sub === "resume" },
-    });
+    const res = await invokeHostRpc(ep, "schedules.update", { id, enabled: sub === "resume" });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`${sub === "resume" ? "Resumed" : "Paused"} schedule ${id} on ${ep.hostId}`);
     return;
@@ -904,14 +1035,12 @@ Subcommands:
   if (sub === "run") {
     const id = positional[0];
     if (!id) throw new Error("Usage: megrez schedule run <id> [--host <host>]");
-    const res = await callMegrezBridgeRpc<{ status?: string; preview?: string; error?: string }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "schedules.run",
-      params: { id },
-      timeoutMs: 120_000,
-    });
+    const res = await invokeHostRpc<{ status?: string; preview?: string; error?: string }>(
+      ep,
+      "schedules.run",
+      { id },
+      { timeoutMs: 120_000 },
+    );
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Run ${id}: status=${res.status ?? "ok"}${res.error ? ` error=${res.error}` : ""}${res.preview ? `\n${res.preview}` : ""}`);
     return;
@@ -920,12 +1049,9 @@ Subcommands:
   if (sub === "runs") {
     const id = positional[0];
     if (!id) throw new Error("Usage: megrez schedule runs <id> [--host <host>] [--limit <n>]");
-    const res = await callMegrezBridgeRpc<{ runs?: Array<Record<string, unknown>> }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "schedules.runs",
-      params: { id, limit: typeof flags.limit === "string" ? Number(flags.limit) : 20 },
+    const res = await invokeHostRpc<{ runs?: Array<Record<string, unknown>> }>(ep, "schedules.runs", {
+      id,
+      limit: typeof flags.limit === "string" ? Number(flags.limit) : 20,
     });
     if (flags.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -940,13 +1066,7 @@ Subcommands:
   if (sub === "rm" || sub === "delete") {
     const id = positional[0];
     if (!id) throw new Error("Usage: megrez schedule rm <id> [--host <host>]");
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "schedules.delete",
-      params: { id },
-    });
+    const res = await invokeHostRpc(ep, "schedules.delete", { id });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Deleted schedule ${id} on ${ep.hostId}`);
     return;
@@ -972,21 +1092,15 @@ Subcommands:
   const ep = await resolveHostEndpoint(hostFlag);
 
   if (sub === "ls" || sub === "list") {
-    const res = await callMegrezBridgeRpc<{
+    const res = await invokeHostRpc<{
       items?: Array<Record<string, unknown>>;
       latestCursor?: number;
       unackedL2Count?: number;
-    }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "outbox.poll",
-      params: {
-        ...(botFlag ? { bot_id: botFlag } : {}),
-        ...(typeof flags.after === "string" ? { after_cursor: Number(flags.after) } : {}),
-        unacked_only: !flags.all,
-        include_l0: Boolean(flags.all),
-      },
+    }>(ep, "outbox.poll", {
+      ...(botFlag ? { bot_id: botFlag } : {}),
+      ...(typeof flags.after === "string" ? { after_cursor: Number(flags.after) } : {}),
+      unacked_only: !flags.all,
+      include_l0: Boolean(flags.all),
     });
     if (flags.json) {
       console.log(JSON.stringify({ host: ep.hostId, ...res }, null, 2));
@@ -1010,16 +1124,10 @@ Subcommands:
     const id = positional[0];
     const upToCursor =
       typeof flags.cursor === "string" ? Number(flags.cursor) : undefined;
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "outbox.ack",
-      params: {
-        ...(id ? { id } : {}),
-        ...(upToCursor !== undefined ? { up_to_cursor: upToCursor } : {}),
-        ...(botFlag ? { bot_id: botFlag } : {}),
-      },
+    const res = await invokeHostRpc(ep, "outbox.ack", {
+      ...(id ? { id } : {}),
+      ...(upToCursor !== undefined ? { up_to_cursor: upToCursor } : {}),
+      ...(botFlag ? { bot_id: botFlag } : {}),
     });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Acknowledged outbox on ${ep.hostId}: ${JSON.stringify(res)}`);
@@ -1040,15 +1148,9 @@ export async function runInboxCommand(argv: string[]): Promise<void> {
   const botFlag = typeof flags.bot === "string" ? flags.bot : undefined;
 
   if (sub === "ls" || sub === "list") {
-    const res = await callMegrezBridgeRpc<{ items?: Array<Record<string, unknown>> }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "inbox.list",
-      params: {
-        ...(botFlag ? { bot_id: botFlag } : {}),
-        ...(typeof flags.status === "string" ? { status: flags.status } : {}),
-      },
+    const res = await invokeHostRpc<{ items?: Array<Record<string, unknown>> }>(ep, "inbox.list", {
+      ...(botFlag ? { bot_id: botFlag } : {}),
+      ...(typeof flags.status === "string" ? { status: flags.status } : {}),
     });
     if (flags.json) {
       console.log(JSON.stringify({ host: ep.hostId, ...res }, null, 2));
@@ -1068,13 +1170,7 @@ export async function runInboxCommand(argv: string[]): Promise<void> {
   }
 
   if (sub === "clear") {
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "inbox.clear",
-      params: { ...(botFlag ? { bot_id: botFlag } : {}) },
-    });
+    const res = await invokeHostRpc(ep, "inbox.clear", { ...(botFlag ? { bot_id: botFlag } : {}) });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Cleared settled inbox rows on ${ep.hostId}: ${JSON.stringify(res)}`);
     return;
@@ -1094,12 +1190,8 @@ export async function runWorkingStateCommand(argv: string[]): Promise<void> {
   const botId = typeof flags.bot === "string" ? flags.bot : "chief";
 
   if (sub === "ls" || sub === "list") {
-    const res = await callMegrezBridgeRpc<{ items?: Array<Record<string, unknown>> }>({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "working_state.list",
-      params: { bot_id: botId },
+    const res = await invokeHostRpc<{ items?: Array<Record<string, unknown>> }>(ep, "working_state.list", {
+      bot_id: botId,
     });
     if (flags.json) {
       console.log(JSON.stringify({ host: ep.hostId, bot: botId, ...res }, null, 2));
@@ -1119,17 +1211,11 @@ export async function runWorkingStateCommand(argv: string[]): Promise<void> {
   if (sub === "set") {
     const content = positional.join(" ").trim();
     if (!content) throw new Error('Usage: megrez working-state set "<text>" --category constraint [--bot <id>]');
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "working_state.set",
-      params: {
-        bot_id: botId,
-        category: typeof flags.category === "string" ? flags.category : "constraint",
-        content,
-        ...(typeof flags.id === "string" ? { id: flags.id } : {}),
-      },
+    const res = await invokeHostRpc(ep, "working_state.set", {
+      bot_id: botId,
+      category: typeof flags.category === "string" ? flags.category : "constraint",
+      content,
+      ...(typeof flags.id === "string" ? { id: flags.id } : {}),
     });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Saved working-state entry on ${botId}@${ep.hostId}`);
@@ -1138,12 +1224,9 @@ export async function runWorkingStateCommand(argv: string[]): Promise<void> {
 
   if (sub === "clear" || sub === "rm") {
     const id = positional[0];
-    const res = await callMegrezBridgeRpc({
-      host: ep.host,
-      port: ep.port,
-      token: ep.token,
-      method: "working_state.clear",
-      params: { bot_id: botId, ...(id ? { id } : {}) },
+    const res = await invokeHostRpc(ep, "working_state.clear", {
+      bot_id: botId,
+      ...(id ? { id } : {}),
     });
     if (flags.json) console.log(JSON.stringify(res, null, 2));
     else console.log(`Cleared working-state on ${botId}@${ep.hostId}: ${JSON.stringify(res)}`);

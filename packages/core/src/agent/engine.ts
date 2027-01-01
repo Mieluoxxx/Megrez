@@ -14,6 +14,10 @@ export interface EngineCapabilities {
   dynamicPrompt: boolean;
   nativeHandoff: boolean;
   idleUnload: boolean;
+  stewardSwitch: boolean;
+  toolDiscovery: boolean;
+  hostLlm: boolean;
+  externalMcp: boolean;
 }
 
 export interface SessionSetup {
@@ -61,6 +65,7 @@ export interface EngineEvents {
 export interface EngineSubscription {
   busy(sessionId: string): boolean;
   running(sessionId: string): boolean;
+  holdsTurn(sessionId: string): boolean;
   dispose(): void;
 }
 

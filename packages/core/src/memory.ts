@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -10,7 +11,95 @@ import {
 import path from "node:path";
 import { atomicWriteUtf8 } from "./storage/atomic-text.js";
 
-export type MemoryScope = "user" | "bot" | "room" | "team";
+export type MemoryScope = "global" | "bot" | "channel";
+
+const CANONICAL_MEMORY_SCOPES = new Set<MemoryScope>(["global", "bot", "channel"]);
+
+export function assertMemoryScope(value: unknown): MemoryScope {
+  if (typeof value === "string") {
+    const s = value.trim().toLowerCase();
+    if (CANONICAL_MEMORY_SCOPES.has(s as MemoryScope)) return s as MemoryScope;
+  }
+  throw new Error(
+    `Unsupported memory scope "${String(value)}". Use "global", "bot", or "channel".`,
+  );
+}
+
+export function dmMemoryChannelId(botId: string, userId: string): string {
+  return `dm:${botId}:${userId}`;
+}
+
+export function isOwnerMemoryTargetId(userId?: string | null): boolean {
+  const id = userId?.trim();
+  if (!id) return false;
+  return id === "owner" || id.startsWith("owner:");
+}
+
+export function isWorkMemoryTargetId(userId?: string | null): boolean {
+  const id = userId?.trim();
+  return Boolean(id && id.startsWith("work:"));
+}
+
+export function parseDelegatedWorkContext(ctx: {
+  delegatedWorkId?: unknown;
+  delegatedAttemptId?: unknown;
+  lifelineKey?: unknown;
+}): { state: "none" } | { state: "valid"; workId: string; attemptId: string; workKey: string } | { state: "invalid" } {
+  const workId = typeof ctx.delegatedWorkId === "string" ? ctx.delegatedWorkId.trim() : "";
+  const attemptId = typeof ctx.delegatedAttemptId === "string" ? ctx.delegatedAttemptId.trim() : "";
+  const lifelineKey = typeof ctx.lifelineKey === "string" ? ctx.lifelineKey.trim() : "";
+  const workLifeline = lifelineKey.startsWith("work:");
+  if (!workId && !attemptId && !workLifeline) return { state: "none" };
+  if (!workId || !attemptId || lifelineKey !== `work:${workId}`) return { state: "invalid" };
+  return { state: "valid", workId, attemptId, workKey: lifelineKey };
+}
+
+export function memorySessionKey(sessionId: string, subjectKey: string): string {
+  return `${sessionId.length}:${sessionId}|${subjectKey}`;
+}
+
+export function resolveMemorySubjectKey(ctx: {
+  botId?: string;
+  userId?: string;
+  roomId?: string;
+  isGroup: boolean;
+}): string {
+  return JSON.stringify(
+    resolveVisibleMemoryTargets(ctx).map((target) => [target.scope, target.targetId ?? ""]),
+  );
+}
+
+export function resolveVisibleMemoryTargets(ctx: {
+  botId?: string;
+  userId?: string;
+  roomId?: string;
+  isGroup: boolean;
+}): Array<{ scope: MemoryScope; targetId?: string }> {
+  const botId = ctx.botId?.trim();
+  if (ctx.isGroup) {
+    const roomId = ctx.roomId?.trim();
+    if (!roomId || roomId.startsWith("fed:")) return [];
+    return [{ scope: "channel", targetId: roomId }];
+  }
+  const userId = ctx.userId?.trim();
+  if (userId && isWorkMemoryTargetId(userId)) {
+    if (!botId) return [];
+    return [{ scope: "channel", targetId: dmMemoryChannelId(botId, userId) }];
+  }
+  if (userId && isOwnerMemoryTargetId(userId)) {
+    const targets: Array<{ scope: MemoryScope; targetId?: string }> = [{ scope: "global" }];
+    if (botId) {
+      targets.push({ scope: "bot", targetId: botId });
+      targets.push({ scope: "channel", targetId: dmMemoryChannelId(botId, userId) });
+    }
+    return targets;
+  }
+  if (userId) {
+    if (!botId) return [];
+    return [{ scope: "channel", targetId: dmMemoryChannelId(botId, userId) }];
+  }
+  return [];
+}
 
 export const MEMORY_LIMITS = {
   entry: 300,
@@ -93,25 +182,26 @@ function looksLikeSecret(text: string): boolean {
 }
 
 export function sanitizeMemoryTargetId(raw: string): string {
-  const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]/g, "_");
+  const cleaned = String(raw ?? "").trim();
   if (!cleaned || cleaned === "." || cleaned === "..") {
     throw new Error(`Invalid memory target id: "${raw}"`);
   }
-  return cleaned;
+  if (/^[A-Za-z0-9._-]+$/.test(cleaned)) return cleaned;
+  return `~${Buffer.from(cleaned, "utf8").toString("base64url")}`;
 }
 
-const KNOWN_ROOM_PLATFORM_RE =
-  /^(qq|telegram|tg|discord|slack|feishu|lark|wechat|onebot|matrix|kook|sandbox)_(.+)$/i;
+export function decodeMemoryTargetId(raw: string): string {
+  if (!raw.startsWith("~")) return raw;
+  try {
+    const decoded = Buffer.from(raw.slice(1), "base64url").toString("utf8");
+    return decoded.length > 0 ? decoded : raw;
+  } catch {
+    return raw;
+  }
+}
 
-/**
- * Restores sanitized on-disk room folder names (e.g. `qq_100000001`) back to
- * canonical `<platform>:<channelId>` room IDs (`qq:100000001`).
- */
 export function canonicalizeRoomId(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes(":")) return trimmed;
-  const m = KNOWN_ROOM_PLATFORM_RE.exec(trimmed);
-  return m ? `${m[1]!.toLowerCase()}:${m[2]!}` : trimmed;
+  return String(raw ?? "").trim();
 }
 
 function sanitizeId(raw: string): string {
@@ -245,14 +335,14 @@ export class MemoryStore {
   }
 
   private scopeDir(scope: MemoryScope, targetId?: string): string {
-    if (scope === "team") {
+    const canonical = assertMemoryScope(scope);
+    if (canonical === "global") {
       return path.join(this.rootDir, "team");
     }
     if (!targetId) {
-      throw new Error(`Memory scope "${scope}" requires targetId`);
+      throw new Error(`Memory scope "${canonical}" requires targetId`);
     }
-    const folder =
-      scope === "user" ? "users" : scope === "bot" ? "bots" : "rooms";
+    const folder = canonical === "bot" ? "bots" : "rooms";
     return path.join(this.rootDir, folder, sanitizeId(targetId));
   }
 
@@ -744,27 +834,14 @@ export class MemoryStore {
     }>;
     summaries: MemoryScopeSummary[];
   } {
-    const scopesToRead: Array<{ scope: MemoryScope; targetId?: string }> = [];
-    if ((!opts.scope || opts.scope === "team") && opts.isGroup !== true) {
-      scopesToRead.push({ scope: "team" });
-    }
-    if (
-      (!opts.scope || opts.scope === "user") &&
-      opts.userId &&
-      opts.isGroup !== true
-    ) {
-      scopesToRead.push({ scope: "user", targetId: opts.userId });
-    }
-    if ((!opts.scope || opts.scope === "bot") && opts.botId) {
-      scopesToRead.push({ scope: "bot", targetId: opts.botId });
-    }
-    if (
-      (!opts.scope || opts.scope === "room") &&
-      opts.roomId &&
-      opts.isGroup !== false
-    ) {
-      scopesToRead.push({ scope: "room", targetId: opts.roomId });
-    }
+    const requestedScope = opts.scope ? assertMemoryScope(opts.scope) : undefined;
+    const isGroup = opts.isGroup === true;
+    const scopesToRead = resolveVisibleMemoryTargets({
+      botId: opts.botId,
+      userId: opts.userId,
+      roomId: opts.roomId,
+      isGroup,
+    }).filter((target) => !requestedScope || target.scope === requestedScope);
 
     const topicName = cleanMemoryTopic(opts.topic);
     const terms = opts.query
@@ -847,7 +924,6 @@ export class MemoryStore {
     isGroup: boolean;
   }): string {
     const blocks: string[] = [];
-
     const formatScopeBlock = (
       title: string,
       snap: MemoryScopeSnapshot,
@@ -864,46 +940,31 @@ export class MemoryStore {
       }
       return lines.join("\n");
     };
-
+    const targets = resolveVisibleMemoryTargets({
+      botId: opts.botId,
+      userId: opts.userId,
+      roomId: opts.roomId,
+      isGroup: opts.isGroup,
+    });
     const allowedScopes: string[] = [];
-
-    if (!opts.isGroup && opts.userId) {
-      allowedScopes.push("chat (private personal memory)");
-      const userBlock = formatScopeBlock(
-        `Personal User Memory (${opts.userId})`,
-        this.readScope("user", opts.userId),
-      );
-      if (userBlock) blocks.push(userBlock);
+    for (const target of targets) {
+      const snap = this.readScope(target.scope, target.targetId);
+      const title =
+        target.scope === "global"
+          ? "Global Memory"
+          : target.scope === "bot"
+            ? `Bot Memory (${target.targetId})`
+            : opts.isGroup
+              ? `Channel Memory (${target.targetId})`
+              : "Direct Message Memory";
+      const block = formatScopeBlock(title, snap);
+      if (block) blocks.push(block);
+      if (!allowedScopes.includes(target.scope)) allowedScopes.push(target.scope);
     }
-
-    if (opts.isGroup && opts.roomId) {
-      allowedScopes.push("chat/room (this group team's isolated shared memory)");
-      const roomBlock = formatScopeBlock(
-        `Group Team Memory (${opts.roomId})`,
-        this.readScope("room", opts.roomId),
-      );
-      if (roomBlock) blocks.push(roomBlock);
-    }
-
-    if (opts.botId) {
-      allowedScopes.push("bot");
-      const botBlock = formatScopeBlock(
-        `Bot Memory (${opts.botId})`,
-        this.readScope("bot", opts.botId),
-      );
-      if (botBlock) blocks.push(botBlock);
-    }
-
-    if (!opts.isGroup) {
-      allowedScopes.push("team");
-      const teamBlock = formatScopeBlock("Team Memory", this.readScope("team"));
-      if (teamBlock) blocks.push(teamBlock);
-    }
-
+    const scopeSummary = allowedScopes.length > 0 ? allowedScopes.join(", ") : "none";
     const boundaryLine = opts.isGroup
-      ? `Context: group team (${opts.roomId ?? "group"}). Accessible scopes: ${allowedScopes.join(", ")}. Personal 1:1 user memory and private personal-team memory are strictly excluded here.`
-      : `Context: 1:1 direct message. Accessible scopes: ${allowedScopes.join(", ")}.`;
-
+      ? `Context: group channel (${opts.roomId ?? "group"}). Accessible scopes: ${scopeSummary}.`
+      : `Context: 1:1 direct message. Accessible scopes: ${scopeSummary}.`;
     return blocks.length > 0
       ? `<memory>\n${boundaryLine}\nAll main memory entries present at session start are loaded below; only call recall() for listed topics or facts saved during this session.\n\n${blocks.join("\n\n")}\n</memory>`
       : `<memory>\n${boundaryLine}\nLoaded entries: none. Do not call recall() unless looking up something saved during this session.\n</memory>`;
@@ -916,51 +977,56 @@ export class MemoryStore {
     roomId?: string;
     isGroup: boolean;
   }): string {
-    const cached = this.sessionSnapshots.get(opts.sessionId);
+    const subjectKey = resolveMemorySubjectKey(opts);
+    const key = memorySessionKey(opts.sessionId, subjectKey);
+    const cached = this.sessionSnapshots.get(key);
     if (cached !== undefined) {
       return cached;
     }
     const rendered = this.renderPromptSection(opts);
-    this.sessionSnapshots.set(opts.sessionId, rendered);
+    this.sessionSnapshots.set(key, rendered);
     return rendered;
   }
 
-  cacheSessionSnapshot(sessionId: string, rendered: string): void {
-    this.sessionSnapshots.set(sessionId, rendered);
+  cacheSessionSnapshot(sessionId: string, rendered: string, subjectKey: string): void {
+    if (!subjectKey) throw new Error("Missing memory visibility subject key");
+    this.sessionSnapshots.set(memorySessionKey(sessionId, subjectKey), rendered);
   }
 
   clearSessionSnapshot(sessionId: string): void {
-    this.sessionSnapshots.delete(sessionId);
+    const prefix = `${sessionId.length}:${sessionId}|`;
+    for (const key of Array.from(this.sessionSnapshots.keys())) {
+      if (key === sessionId || key.startsWith(prefix)) {
+        this.sessionSnapshots.delete(key);
+      }
+    }
   }
 
   getKnowledgeBase(
     botIds: string[],
     roomIds: string[],
-    userIds: string[] = [],
+    _userIds: string[] = [],
   ): MemoryKnowledgeBase {
     const targets: Array<{ scope: MemoryScope; targetId?: string }> = [
-      { scope: "team" },
+      { scope: "global" },
     ];
-    const usersDir = path.join(this.rootDir, "users");
-    const diskUserIds = existsSync(usersDir) ? readdirSync(usersDir) : [];
-    for (const id of Array.from(new Set([...userIds, ...diskUserIds])).sort()) {
-      targets.push({ scope: "user", targetId: id });
-    }
     const botsDir = path.join(this.rootDir, "bots");
-    const diskBotIds = existsSync(botsDir) ? readdirSync(botsDir) : [];
-    for (const id of Array.from(new Set([...botIds, ...diskBotIds])).sort()) {
-      targets.push({ scope: "bot", targetId: id });
+    const diskBotIds = existsSync(botsDir)
+      ? readdirSync(botsDir).map(decodeMemoryTargetId)
+      : [];
+    for (const id of Array.from(new Set([...botIds.map(String), ...diskBotIds])).sort()) {
+      if (id) targets.push({ scope: "bot", targetId: id });
     }
     const roomsDir = path.join(this.rootDir, "rooms");
     const diskRoomIds = existsSync(roomsDir)
-      ? readdirSync(roomsDir).map(canonicalizeRoomId)
+      ? readdirSync(roomsDir).map(decodeMemoryTargetId)
       : [];
     for (
       const id of Array.from(
-        new Set([...roomIds.map(canonicalizeRoomId), ...diskRoomIds]),
+        new Set([...roomIds.map(String), ...diskRoomIds]),
       ).sort()
     ) {
-      targets.push({ scope: "room", targetId: id });
+      if (id) targets.push({ scope: "channel", targetId: id });
     }
 
     const files: MemoryKbFile[] = [];
@@ -1028,7 +1094,7 @@ export class MemoryStore {
   getOverview(
     botIds: string[],
     roomIds: string[],
-    userIds: string[] = [],
+    _userIds: string[] = [],
   ): MemoryScopeSummary[] {
     const out: MemoryScopeSummary[] = [];
     const summarize = (scope: MemoryScope, targetId?: string) => {
@@ -1048,28 +1114,24 @@ export class MemoryStore {
         totalEntries,
       });
     };
-
-    summarize("team");
-    const usersDir = path.join(this.rootDir, "users");
-    const diskUserIds = existsSync(usersDir) ? readdirSync(usersDir) : [];
-    for (const id of Array.from(new Set([...userIds, ...diskUserIds])).sort()) {
-      summarize("user", id);
-    }
+    summarize("global");
     const botsDir = path.join(this.rootDir, "bots");
-    const diskBotIds = existsSync(botsDir) ? readdirSync(botsDir) : [];
-    for (const id of Array.from(new Set([...botIds, ...diskBotIds])).sort()) {
-      summarize("bot", id);
+    const diskBotIds = existsSync(botsDir)
+      ? readdirSync(botsDir).map(decodeMemoryTargetId)
+      : [];
+    for (const id of Array.from(new Set([...botIds.map(String), ...diskBotIds])).sort()) {
+      if (id) summarize("bot", id);
     }
     const roomsDir = path.join(this.rootDir, "rooms");
     const diskRoomIds = existsSync(roomsDir)
-      ? readdirSync(roomsDir).map(canonicalizeRoomId)
+      ? readdirSync(roomsDir).map(decodeMemoryTargetId)
       : [];
     for (
       const id of Array.from(
-        new Set([...roomIds.map(canonicalizeRoomId), ...diskRoomIds]),
+        new Set([...roomIds.map(String), ...diskRoomIds]),
       ).sort()
     ) {
-      summarize("room", id);
+      if (id) summarize("channel", id);
     }
     return out;
   }
@@ -1126,12 +1188,8 @@ export class MemoryStore {
     });
   }
 
-  /**
-   * Atomically replaces the local read-only Markdown mirror of L1 Control Plane
-   * shared memory (`owner` -> `users/owner/`, `fleet` -> `team/`).
-   */
   replaceSharedMirror(
-    scope: "user" | "team",
+    scope: MemoryScope,
     entries: Array<{
       id?: string;
       topic?: string;
@@ -1143,8 +1201,11 @@ export class MemoryStore {
       updatedAt?: number;
     }>,
   ): void {
-    const targetId = scope === "user" ? "owner" : undefined;
-    const dir = path.dirname(this.filePathFor(scope, targetId).filePath);
+    const canonical = assertMemoryScope(scope);
+    if (canonical !== "global") {
+      throw new Error(`Shared mirror only supports global memory, got "${scope}"`);
+    }
+    const dir = path.dirname(this.filePathFor("global").filePath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
 
     const residentLines: string[] = [];

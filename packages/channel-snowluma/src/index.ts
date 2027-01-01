@@ -1,4 +1,10 @@
-import { Logger, Schema, Service, type MegrezBotConfig } from "@megrez/core";
+import {
+  accountRoomId,
+  Logger,
+  Schema,
+  Service,
+  type MegrezBotConfig,
+} from "@megrez/core";
 import {
   createWebSocketClient,
   type JsonObject,
@@ -59,7 +65,7 @@ declare module "cordis" {
  */
 export class SnowLumaService extends Service<SnowLumaPluginConfig> {
   static readonly inject = {
-    optional: ["health", "lifeline", "megrezMemory"],
+    optional: ["health", "lifeline"],
   };
 
   private readonly liveBots = new Map<string, SnowLumaBot>();
@@ -77,7 +83,18 @@ export class SnowLumaService extends Service<SnowLumaPluginConfig> {
 
   getBot(selfId?: string): SnowLumaBot | undefined {
     if (selfId) return this.liveBots.get(selfId);
-    return this.liveBots.values().next().value;
+    for (const bot of this.liveBots.values()) {
+      if (bot.isConnected) return bot;
+    }
+    return undefined;
+  }
+
+  private onlineBotCount(): number {
+    let count = 0;
+    for (const bot of this.liveBots.values()) {
+      if (bot.isConnected) count += 1;
+    }
+    return count;
   }
 
   async raw(
@@ -86,7 +103,16 @@ export class SnowLumaService extends Service<SnowLumaPluginConfig> {
     selfId?: string,
   ): Promise<unknown> {
     const bot = this.getBot(selfId);
-    if (!bot) throw new Error("No active SnowLuma QQ bot connected.");
+    if (!bot) {
+      throw new Error(
+        selfId
+          ? `SnowLuma QQ account ${selfId} is not connected.`
+          : "No active SnowLuma QQ bot connected.",
+      );
+    }
+    if (!bot.isConnected) {
+      throw new Error(`SnowLuma QQ account ${bot.selfId || selfId || "unknown"} is offline.`);
+    }
     return bot.api.raw(action, params);
   }
 
@@ -95,24 +121,32 @@ export class SnowLumaService extends Service<SnowLumaPluginConfig> {
 
     registerSnowLumaGroupEnhancer(this.ctx, this.config);
 
-    // Register channel-isolated memory policy via Koishi ForkScope so core has zero QQ coupling.
-    this.ctx.inject(["megrezMemory"], (mctx) => {
-      mctx.megrezMemory.registerChannelMemory(mctx, {
-        platform: "snowluma",
-        suppressOwnerInGroup: true,
-      });
-    });
-
     // Register channel safety Hook & Skill onto bound bot(s) via Koishi plugin scope.
     this.ctx.inject(["lifeline"], (lctx) => {
-      const targetRef = (this.config.defaultBot ?? "").trim().toLowerCase();
+      const refs = new Set<string>();
+      const addRef = (raw?: string) => {
+        const value = (raw ?? "").trim().toLowerCase();
+        if (value) refs.add(value);
+      };
+      addRef(this.config.defaultBot);
+      for (const ref of Object.values(this.config.groupBots ?? {})) addRef(ref);
+      const matchRefs = (): string[] => {
+        if (refs.size > 0) return Array.from(refs);
+        const def = lctx.get("team")?.getDefaultBot();
+        if (!def) return [];
+        return [def.id, def.name, ...(def.aliases ?? [])]
+          .filter(Boolean)
+          .map((v) => v.toLowerCase());
+      };
       lctx.lifeline.registerBotExtension(lctx, {
         id: "snowluma-channel",
         match: (bot: MegrezBotConfig) => {
-          if (!targetRef) return false;
-          if (bot.id.toLowerCase() === targetRef) return true;
-          if (bot.name.toLowerCase() === targetRef) return true;
-          return (bot.aliases ?? []).some((a) => a.toLowerCase() === targetRef);
+          const candidates = matchRefs();
+          if (candidates.length === 0) return false;
+          const names = [bot.id, bot.name, ...(bot.aliases ?? [])]
+            .filter(Boolean)
+            .map((v) => v.toLowerCase());
+          return names.some((name) => candidates.includes(name));
         },
         replaceBaseHook: true,
         excludeBaseSkills: ["megrez-bot", "megrez-collab", "megrez-hc"],
@@ -205,6 +239,7 @@ This bot is attached to an external QQ channel via \`@megrez/channel-snowluma\`.
 
     client.on("open", () => {
       void (async () => {
+        bot.online();
         const login = await bot.syncLoginInfo();
         if (login?.userId && login.userId !== mapKey) {
           this.liveBots.delete(mapKey);
@@ -225,10 +260,12 @@ This bot is attached to an external QQ channel via \`@megrez/channel-snowluma\`.
             for (const g of groups ?? []) {
               const gid = String(g.group_id ?? "").trim();
               if (!gid) continue;
+              const accountId = bot.selfId.trim();
+              if (!accountId) continue;
               const routedRef = this.config.groupBots?.[gid] ?? this.config.defaultBot;
               const resolvedBot = routedRef ? team.findBotByRef(routedRef) : undefined;
               team.coordination.upsertTeamGroup({
-                id: `qq:${gid}`,
+                id: accountRoomId("qq", accountId, gid),
                 platform: "qq",
                 channelId: gid,
                 name: String(g.group_name ?? gid),
@@ -299,23 +336,21 @@ This bot is attached to an external QQ channel via \`@megrez/channel-snowluma\`.
         selfId: sid,
       });
       this.liveBots.set(sid, bot);
+      bot.online();
       void (async () => {
         const login = await bot.syncLoginInfo();
-        bot.online();
         logger.info(
           `SnowLuma Reverse WS connected: ${login ? `${login.nickname}(${login.userId})` : sid}`,
         );
-        reporter?.ok(`reverse ws://${host}:${port}${wsPath} (${this.liveBots.size} online)`);
+        reporter?.ok(`reverse ws://${host}:${port}${wsPath} (${this.onlineBotCount()} online)`);
       })();
     });
     server.on("disconnect", ({ client }) => {
       const bot = this.liveBots.get(client.selfId);
-      // Guard against Reverse WS reconnect race where new socket connects before old socket disconnects
       if (bot && bot.client === client) {
-        this.liveBots.delete(client.selfId);
-        void bot.dispose();
+        bot.offline();
       }
-      reporter?.ok(`reverse ws://${host}:${port}${wsPath} (${this.liveBots.size} online)`);
+      reporter?.ok(`reverse ws://${host}:${port}${wsPath} (${this.onlineBotCount()} online)`);
     });
 
     await server.listen();
@@ -371,6 +406,7 @@ export const Config: SchemaType<SnowLumaPluginConfig> = Schema.object({
   requestTimeoutMs: Schema.number().default(30_000),
   defaultBot: Schema.string().description("Default Megrez Bot name/id for this QQ channel (e.g. assistant)"),
   groupBots: Schema.dict(String).description("Per-group Megrez Bot mapping"),
+  groupPolicy: Schema.union(["mention", "always"]).default("mention"),
   allowedGroups: Schema.array(String),
   allowedPrivateUsers: Schema.array(String),
   ignoreAutoReply: Schema.boolean().default(true),

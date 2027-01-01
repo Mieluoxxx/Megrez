@@ -39,6 +39,7 @@ import {
   runTeams,
   runWorks,
 } from "./commands/inspect.js";
+import { runWorksCommand } from "./commands/works.js";
 import { isDaemonAlive, requestUnixJson, requireDaemonSocket } from "./ipc.js";
 
 function printHelp(): void {
@@ -63,7 +64,7 @@ Commands:
   bots                         Show all Bots, status, permanent Part number, context %, and model
   teams [id] [memory|history|clear]  List all Teams (Personal + every group) or inspect a group team
   guard <text>                 Test Gemini Embedding 2 input screening verdict & scores on sample text
-  works                        Show open / waiting delegated works
+  works [delegate|show|answer|cancel] Manage or inspect delegated works
   memory [bot] [--all]         Show 2-layer long-term memories (Layer 1 Markdown + Layer 2 SQLite)
   history [bot] [all|<N>]      Load full conversation context history (active Part, all Parts, or last N)
   model [query] [--bot <id>]   Show available models or switch a Bot's model (number, id, or reset)
@@ -156,6 +157,26 @@ function parseArgs(argv: string[]): CliFlags {
 }
 
 
+function steerFailureMessage(reason?: string): string {
+  const code = reason ?? "unknown";
+  switch (code) {
+    case "idle":
+      return `No active turn is running (reason: ${code}).`;
+    case "unsupported":
+      return `This session does not support steering (reason: ${code}).`;
+    case "attachments":
+      return `This session does not support steering with attachments (reason: ${code}).`;
+    case "in_progress":
+      return `Steering is already in progress (reason: ${code}).`;
+    case "rejected":
+      return `Steering was rejected (reason: ${code}).`;
+    case "injection_failed":
+      return `Steer result unknown (reason: ${code}): 结果未知，勿重复发送。`;
+    default:
+      return `Steering failed (reason: ${code}).`;
+  }
+}
+
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === "login") {
@@ -200,6 +221,10 @@ async function main(): Promise<void> {
   }
   if (rawArgv[0] === "working-state" || rawArgv[0] === "ws") {
     await runWorkingStateCommand(rawArgv.slice(1));
+    return;
+  }
+  if (rawArgv[0] === "works") {
+    await runWorksCommand(rawArgv.slice(1));
     return;
   }
 
@@ -295,21 +320,23 @@ async function main(): Promise<void> {
     const { data } = await requestUnixJson<{
       ok?: boolean;
       accepted?: boolean;
+      reason?: string;
       error?: string;
     }>(socketPath, "POST", "/steer", {
       ...(flags.bot ? { bot: flags.bot } : {}),
       text,
     });
-    if (!data.ok) {
+    if (data.accepted === true) {
+      console.log("Steered message into active turn.");
+      return;
+    }
+    if (data.ok === false && !data.reason) {
       console.error(data.error ?? "Failed to steer");
       process.exit(1);
     }
-    console.log(
-      data.accepted
-        ? "Steered message into active turn."
-        : "No active turn right now.",
-    );
-    return;
+    const reason = data.reason ?? "unknown";
+    console.error(`Steer failed (reason=${reason}): ${steerFailureMessage(reason)}`);
+    process.exit(1);
   }
   if (flags.subcommand === "new-part" || flags.subcommand === "clear" || flags.subcommand === "handoff") {
     const withHandoff = flags.subcommand === "handoff";

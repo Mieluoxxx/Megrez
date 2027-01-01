@@ -2,9 +2,9 @@
 EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS Msgs, NONE
-VARIABLES queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+VARIABLES journal, uncertain, queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
           executedCount, doubleSettled, observerOverlap, native, engineReady, subscribed
-vars == <<queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
+vars == <<journal, uncertain, queue, active, promoting, cancelPromoting, steerPhase, msgStatus,
           executedCount, doubleSettled, observerOverlap, native, engineReady, subscribed>>
 
 InSeq(x, s) == \E i \in 1..Len(s) : s[i] = x
@@ -12,6 +12,8 @@ Ending(status) == \E m \in Msgs : status[m] = "ending"
 Running == \E m \in Msgs : msgStatus[m] = "running"
 
 Init ==
+  /\ journal = <<>>
+  /\ uncertain = {}
   /\ queue = <<>>
   /\ active = FALSE
   /\ promoting = NONE
@@ -84,14 +86,21 @@ EngineRejectSteer ==
   /\ UNCHANGED <<queue, active, promoting, cancelPromoting, msgStatus,
                  executedCount, doubleSettled, observerOverlap, native>>
 
+LoseSteerAck ==
+  /\ promoting # NONE /\ steerPhase \in {"accepted", "rejected"}
+  /\ steerPhase' = "unknown"
+  /\ UNCHANGED <<queue, active, promoting, cancelPromoting, msgStatus,
+                 executedCount, doubleSettled, observerOverlap, native, engineReady, subscribed>>
+
 FinishPromote ==
   /\ UNCHANGED <<engineReady, subscribed>>
-  /\ promoting # NONE /\ steerPhase \in {"accepted", "rejected"}
+  /\ promoting # NONE /\ steerPhase \in {"accepted", "rejected", "unknown"}
   /\ LET m == promoting
          accepted == steerPhase = "accepted"
-         settle == InSeq(m, queue) /\ (accepted \/ m \in cancelPromoting)
+         lost == steerPhase = "unknown"
+         settle == InSeq(m, queue) /\ (accepted \/ lost \/ m \in cancelPromoting)
          q == IF settle THEN SelectSeq(queue, LAMBDA e : e # m) ELSE queue
-         outcome == IF accepted THEN "steered" ELSE "cancelled"
+         outcome == IF lost THEN "unknown" ELSE IF accepted THEN "steered" ELSE "cancelled"
          status == IF settle THEN [msgStatus EXCEPT ![m] = outcome] ELSE msgStatus
      IN /\ cancelPromoting' = cancelPromoting \ {m}
         /\ doubleSettled' = (doubleSettled \/ (accepted /\ ~InSeq(m, queue)))
@@ -166,18 +175,60 @@ Quiescent ==
   /\ ~active /\ ~Ending(msgStatus) /\ native \in {"none", "slept"}
   /\ promoting = NONE /\ cancelPromoting = {} /\ steerPhase = "idle"
   /\ Len(queue) = 0
-  /\ \A m \in Msgs : msgStatus[m] \in {"done", "steered", "cancelled"}
+  /\ \A m \in Msgs : msgStatus[m] \in {"done", "steered", "cancelled", "failed", "unknown", "interrupted"}
   /\ UNCHANGED vars
 
-Next ==
+Live ==
   \/ \E m \in Msgs : SendTurn(m)
   \/ \E m \in Msgs : StartPromote(m)
-  \/ EngineAcceptSteer \/ EngineRejectSteer \/ FinishPromote
+  \/ EngineAcceptSteer \/ EngineRejectSteer \/ LoseSteerAck \/ FinishPromote
   \/ \E m \in Msgs : RemoveQueued(m)
   \/ StopTurnClearQueue
   \/ \E m \in Msgs : TurnFinishEnterFinally(m)
   \/ \E m \in Msgs : TurnFinishAfterObservers(m)
   \/ BindEngine \/ DeferNative \/ NativeWake \/ NativeReserve \/ NativeSleep \/ Quiescent
+
+Outstanding(status) == status \in {"queued", "running", "ending"}
+
+Persist ==
+  LET incoming == {m \in Msgs : msgStatus[m] = "new" /\ msgStatus'[m] = "queued"}
+      rows == IF incoming = {} THEN journal ELSE Append(journal, CHOOSE m \in incoming : TRUE)
+      lost == IF steerPhase' = "unknown" THEN {promoting'} ELSE {}
+  IN /\ journal' = SelectSeq(rows, LAMBDA m : Outstanding(msgStatus'[m]))
+     /\ uncertain' = uncertain \cup lost
+
+Recover(finished) ==
+  /\ engineReady /\ (Busy \/ Len(journal) > 0)
+  /\ LET claimed == {m \in Msgs : InSeq(m, journal) /\ m \notin finished /\ (m = promoting \/ msgStatus[m] # "queued")}
+         pending == {m \in Msgs : InSeq(m, journal) /\ m \notin (claimed \cup finished)}
+     IN \E denied \in SUBSET pending :
+          LET recovered == SelectSeq(journal, LAMBDA m : m \in pending \ denied)
+              status == [m \in Msgs |-> CASE m \in finished -> "done"
+                                          [] m \in claimed -> "unknown"
+                                          [] m \in denied -> "failed"
+                                          [] m \in pending -> "queued"
+                                          [] Outstanding(msgStatus[m]) -> "interrupted"
+                                          [] OTHER -> msgStatus[m]]
+          IN /\ journal' = recovered
+             /\ uncertain' = uncertain \cup claimed
+             /\ DrainNext(recovered, status, FALSE, FALSE, NONE)
+  /\ native' = "none" /\ promoting' = NONE /\ steerPhase' = "idle"
+  /\ cancelPromoting' = {}
+  /\ UNCHANGED <<engineReady, subscribed, doubleSettled>>
+
+Restart == Recover({})
+
+GracefulRestart ==
+  /\ Ending(msgStatus) /\ promoting = NONE /\ ~NativeHeld
+  /\ Recover({m \in Msgs : msgStatus[m] = "ending"})
+
+Next == (Live /\ Persist) \/ Restart \/ GracefulRestart
+
+DurableOrder ==
+  /\ queue = SelectSeq(journal, LAMBDA m : msgStatus[m] = "queued")
+  /\ \A i \in 1..Len(journal) : msgStatus[journal[i]] \in {"running", "ending"} => i = 1
+NoBlindRetry == \A m \in uncertain :
+  msgStatus[m] = "unknown" \/ (m = promoting /\ steerPhase = "unknown")
 
 Spec == Init /\ [][Next]_vars
 NoSilentDrop == \A m \in Msgs : (msgStatus[m] = "queued") <=> InSeq(m, queue)

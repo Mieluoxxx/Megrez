@@ -1,7 +1,6 @@
 import {
   Bot,
   h,
-  isExplicitOwner,
   Logger,
   type ChannelGroupSnapshot,
   type MegrezChannelAdapter,
@@ -37,6 +36,7 @@ export interface SnowLumaBotOptions {
   selfId?: string;
   /** Default Megrez Bot name/id for this QQ account (e.g. "assistant") */
   defaultBot?: string;
+  groupPolicy?: "mention" | "always";
   /** Per-group Megrez Bot routing override (`{ "<groupId>": "assistant" }`) */
   groupBots?: Record<string, string>;
   allowedGroups?: string[];
@@ -148,6 +148,7 @@ export class SnowLumaBot
 
   /** Implements `MegrezChannelAdapter.listChannelGroups` for `pnpm cli teams` discovery. */
   async listChannelGroups(): Promise<ChannelGroupSnapshot[]> {
+    this.assertConnected();
     const groups = await this.client.getGroupList();
     return (groups ?? [])
       .map((g) => {
@@ -169,15 +170,12 @@ export class SnowLumaBot
       messageId?: string;
       platform?: string;
       userId?: string;
+      selfId?: string;
+      verifiedOwner?: boolean;
       isDirect?: boolean;
     } | null;
     if (!s?.messageId || s.isDirect) return;
-    const owners = this.ctx.root.megrezAgentPolicy?.owners;
-    const senderIsOwner = isExplicitOwner(
-      owners,
-      s.platform ?? this.platform ?? "qq",
-      s.userId,
-    );
+    const senderIsOwner = s.verifiedOwner === true;
     const emoji =
       senderIsOwner && this.config.ownerAckEmoji !== undefined
         ? this.config.ownerAckEmoji
@@ -193,6 +191,7 @@ export class SnowLumaBot
     const emoji =
       emojiOverride !== undefined ? emojiOverride : this.config.ackEmoji;
     if (!emoji || typeof emoji !== "string" || !emoji.trim()) return;
+    this.assertConnected();
     const mid = Number.parseInt(messageId, 10);
     if (!Number.isFinite(mid) || mid === 0) return;
     await this.client.setMsgEmojiLike(mid, emoji.trim(), true).catch(() => undefined);
@@ -356,15 +355,16 @@ export class SnowLumaBot
   }
 
   private async handleMessageEvent(event: OneBotMessageEvent): Promise<void> {
+    if (!this.isConnected) return;
     // Ignore echoed self messages
     if (event.post_type === "message_sent") return;
-    if (event.self_id) {
-      const sid = String(event.self_id);
+    const accountId = event.self_id ? String(event.self_id) : this.selfId;
+    if (accountId) {
       if (!this.selfId) {
-        this.selfId = sid;
-        this.user = { ...this.user, id: sid };
+        this.selfId = accountId;
+        this.user = { ...this.user, id: accountId };
       }
-      if (String(event.user_id) === sid) return;
+      if (String(event.user_id) === accountId) return;
     }
 
     // Filter QQ auto-replies to prevent infinite loops
@@ -400,7 +400,7 @@ export class SnowLumaBot
     const session = this.session({
       type: "message",
       timestamp: (event.time ? event.time * 1000 : Date.now()),
-      selfId: this.selfId,
+      selfId: accountId,
       channel: {
         id: channelId,
         type: isGroup ? CHANNEL_TYPE_TEXT : CHANNEL_TYPE_DIRECT,
@@ -428,15 +428,16 @@ export class SnowLumaBot
     const routedBot =
       (isGroup ? this.config.groupBots?.[groupId] : undefined) ??
       this.config.defaultBot;
-    if (routedBot) {
-      (session as { megrezDefaultBot?: string }).megrezDefaultBot = routedBot;
-    }
+    if (routedBot) session.megrezDefaultBot = routedBot;
+    session.megrezGroupPolicy = this.config.groupPolicy ?? "mention";
 
     this.dispatch(session);
   }
 
   private async handleNoticeEvent(event: OneBotNoticeEvent): Promise<void> {
+    if (!this.isConnected) return;
     const raw = event as Record<string, unknown>;
+    const accountId = raw.self_id ? String(raw.self_id) : this.selfId;
     const noticeType = String(raw.notice_type ?? "");
     const subType = String(raw.sub_type ?? "");
     const groupId = raw.group_id ? String(raw.group_id) : "";
@@ -448,7 +449,7 @@ export class SnowLumaBot
         this.session({
           type: "guild-member-added",
           timestamp: ts,
-          selfId: this.selfId,
+          selfId: accountId,
           guild: { id: groupId },
           channel: { id: groupId, type: CHANNEL_TYPE_TEXT },
           user: { id: userId },
@@ -459,7 +460,7 @@ export class SnowLumaBot
         this.session({
           type: "guild-member-deleted",
           timestamp: ts,
-          selfId: this.selfId,
+          selfId: accountId,
           guild: { id: groupId },
           channel: { id: groupId, type: CHANNEL_TYPE_TEXT },
           user: { id: userId },
@@ -474,7 +475,7 @@ export class SnowLumaBot
         this.session({
           type: "message-deleted",
           timestamp: ts,
-          selfId: this.selfId,
+          selfId: accountId,
           ...(isGroup ? { guild: { id: groupId } } : {}),
           channel: {
             id: isGroup ? groupId : `private:${userId}`,
@@ -527,7 +528,7 @@ export class SnowLumaBot
         this.session({
           type: isAdd ? "reaction-added" : "reaction-removed",
           timestamp: ts,
-          selfId: this.selfId,
+          selfId: accountId,
           ...(groupId ? { guild: { id: groupId } } : {}),
           channel: { id: groupId || `private:${userId}`, type: CHANNEL_TYPE_TEXT },
           user: { id: userId },
@@ -538,7 +539,9 @@ export class SnowLumaBot
   }
 
   private async handleRequestEvent(event: OneBotRequestEvent): Promise<void> {
+    if (!this.isConnected) return;
     const raw = event as Record<string, unknown>;
+    const accountId = raw.self_id ? String(raw.self_id) : this.selfId;
     const reqType = String(raw.request_type ?? "");
     const flag = String(raw.flag ?? "");
     const userId = String(raw.user_id ?? "");
@@ -554,7 +557,7 @@ export class SnowLumaBot
         this.session({
           type: "friend-request",
           timestamp: ts,
-          selfId: this.selfId,
+          selfId: accountId,
           user: { id: userId },
           message: { id: flag, content: comment },
         }),
@@ -573,7 +576,7 @@ export class SnowLumaBot
         this.session({
           type: sub === "invite" ? "guild-request" : "guild-member-request",
           timestamp: ts,
-          selfId: this.selfId,
+          selfId: accountId,
           guild: { id: groupId },
           user: { id: userId },
           message: { id: `${sub}:${flag}`, content: comment },
@@ -590,6 +593,7 @@ export class SnowLumaBot
     _referrer?: string,
     options?: Universal.SendOptions,
   ): Promise<string[]> {
+    this.assertConnected();
     const { isPrivate, targetId } = parseChannelTarget(channelId);
     if (!Number.isFinite(targetId)) {
       throw new Error(`Invalid SnowLuma QQ channelId "${channelId}"`);
@@ -744,6 +748,7 @@ export class SnowLumaBot
     _channelId: string,
     messageId: string,
   ): Promise<void> {
+    this.assertConnected();
     const id = Number.parseInt(messageId, 10);
     if (Number.isFinite(id)) {
       await this.client.deleteMessage(id);
@@ -754,6 +759,7 @@ export class SnowLumaBot
     _channelId: string,
     messageId: string,
   ): Promise<Universal.Message> {
+    this.assertConnected();
     const id = Number.parseInt(messageId, 10);
     const res = await this.client.getMessage(id);
     const segs = coerceSegments(res.message, res.raw_message);
@@ -773,6 +779,7 @@ export class SnowLumaBot
   }
 
   override async getGuild(guildId: string): Promise<Universal.Guild> {
+    this.assertConnected();
     const info = await this.client.getGroupInfo(Number.parseInt(guildId, 10));
     return {
       id: String(info.group_id ?? guildId),
@@ -781,6 +788,7 @@ export class SnowLumaBot
   }
 
   override async getGuildList(): Promise<Universal.List<Universal.Guild>> {
+    this.assertConnected();
     const groups = await this.client.getGroupList();
     return {
       data: (groups ?? []).map((g) => ({
@@ -794,6 +802,7 @@ export class SnowLumaBot
     guildId: string,
     userId: string,
   ): Promise<Universal.GuildMember> {
+    this.assertConnected();
     const m = await this.client.getGroupMemberInfo(
       Number.parseInt(guildId, 10),
       Number.parseInt(userId, 10),
@@ -811,6 +820,7 @@ export class SnowLumaBot
   override async getGuildMemberList(
     guildId: string,
   ): Promise<Universal.List<Universal.GuildMember>> {
+    this.assertConnected();
     const members = await this.client.getGroupMemberList(
       Number.parseInt(guildId, 10),
     );
@@ -831,6 +841,7 @@ export class SnowLumaBot
     userId: string,
     permanent?: boolean,
   ): Promise<void> {
+    this.assertConnected();
     await this.client.setGroupKick(
       Number.parseInt(guildId, 10),
       Number.parseInt(userId, 10),
@@ -843,6 +854,7 @@ export class SnowLumaBot
     userId: string,
     duration: number,
   ): Promise<void> {
+    this.assertConnected();
     await this.client.setGroupBan(
       Number.parseInt(guildId, 10),
       Number.parseInt(userId, 10),
@@ -855,6 +867,7 @@ export class SnowLumaBot
     messageId: string,
     emoji: string,
   ): Promise<void> {
+    this.assertConnected();
     await this.client.setMsgEmojiLike(Number.parseInt(messageId, 10), emoji, true);
   }
 
@@ -863,6 +876,7 @@ export class SnowLumaBot
     messageId: string,
     emoji: string,
   ): Promise<void> {
+    this.assertConnected();
     await this.client.setMsgEmojiLike(Number.parseInt(messageId, 10), emoji, false);
   }
 
@@ -871,6 +885,7 @@ export class SnowLumaBot
     approve: boolean,
     _comment?: string,
   ): Promise<void> {
+    this.assertConnected();
     await this.client.setFriendAddRequest(messageId, approve);
   }
 
@@ -879,6 +894,7 @@ export class SnowLumaBot
     approve: boolean,
     comment?: string,
   ): Promise<void> {
+    this.assertConnected();
     const idx = messageId.indexOf(":");
     const subType = idx > 0 ? messageId.slice(0, idx) : "invite";
     const flag = idx > 0 ? messageId.slice(idx + 1) : messageId;

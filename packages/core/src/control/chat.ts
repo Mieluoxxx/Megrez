@@ -58,6 +58,7 @@ export async function streamChat(
   body: Record<string, unknown>,
   isResume: boolean,
   approvals: ControlApprovals,
+  shutdownSignal?: AbortSignal,
 ) {
   const rawInput = String(body.input ?? "").trim();
   const rawImages = Array.isArray(body.images) ? body.images : [];
@@ -89,6 +90,26 @@ export async function streamChat(
       }
     }
   };
+  let terminalSent = false;
+  const endStream = (ev: Record<string, unknown>) => {
+    if (terminalSent || res.writableEnded || res.destroyed) return;
+    terminalSent = true;
+    emit(ev);
+    if (!res.writableEnded && !res.destroyed && res.writable) {
+      try {
+        res.end();
+      } catch {
+        res.destroy();
+      }
+    }
+  };
+  const terminateForShutdown = () => {
+    endStream({ type: "error", message: "服务停止，结果未确认，勿重发" });
+  };
+  if (shutdownSignal?.aborted) {
+    terminateForShutdown();
+    return;
+  }
   const sink = streamSink(emit);
   if (body.interactiveApproval === true) {
     sink.requestApproval = (reason, signal) => approvals.ask(res, reason, signal);
@@ -99,21 +120,54 @@ export async function streamChat(
     sink,
   };
 
-  const result = isResume
-    ? await ctx.lifeline.resumeTurn(baseReq)
-    : await ctx.lifeline.sendTurn({
+  const turnPromise = isResume
+    ? ctx.lifeline.resumeTurn(baseReq)
+    : ctx.lifeline.sendTurn({
         ...baseReq,
         input: `[via cli · role:owner] ${input}`,
         ...(images.length > 0 ? { images } : {}),
       });
-  if (!res.writableEnded && !res.destroyed) {
-    emit({
-      type: "end",
-      partNumber: result.partNumber,
-      reason: result.reason,
-      canResume: result.canResume,
-      error: result.error,
+  let result: Awaited<typeof turnPromise> | null;
+  if (!shutdownSignal) {
+    result = await turnPromise;
+  } else {
+    const signal = shutdownSignal;
+    result = await new Promise<Awaited<typeof turnPromise> | null>((resolve, reject) => {
+      let settled = false;
+      function onAbort() {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        terminateForShutdown();
+        resolve(null);
+      }
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      turnPromise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
     });
-    res.end();
   }
+  if (result === null) return;
+  endStream({
+    type: "end",
+    partNumber: result.partNumber,
+    reason: result.reason,
+    canResume: result.canResume,
+    error: result.error,
+  });
 }

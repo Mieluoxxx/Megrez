@@ -9,6 +9,7 @@ import type { ImageAttachment } from "@mizar/sdk";
 import {
   resolveMegrezHome,
   type MegrezInputGuardConfig,
+  type MegrezSessionExtensions,
 } from "./config.js";
 import {
   callGeminiDecision,
@@ -16,9 +17,33 @@ import {
   resolveDecisionEndpoint,
   type DecisionIntent,
 } from "./decision-guard.js";
-import { Logger } from "./runtime.js";
+import { resolveMessageRoute } from "./messaging/route.js";
+import { accountRoomId, Logger, Service } from "./runtime.js";
+import type { Context, Plugin } from "cordis";
 
 const logger = new Logger("megrez:input-guard");
+
+interface SessionInputGuardRecord {
+  guard: EmbeddingInputGuard;
+  promise: Promise<InputGuardDecision>;
+}
+
+const sessionInputGuardDecisions = new WeakMap<
+  object,
+  SessionInputGuardRecord
+>();
+
+export function evaluateInputGuardOnce(
+  guard: EmbeddingInputGuard,
+  session: object,
+  opts: Parameters<EmbeddingInputGuard["evaluate"]>[0],
+): Promise<InputGuardDecision> {
+  const existing = sessionInputGuardDecisions.get(session);
+  if (existing && existing.guard === guard) return existing.promise;
+  const promise = guard.evaluate(opts);
+  sessionInputGuardDecisions.set(session, { guard, promise });
+  return promise;
+}
 
 const DEFAULT_NEGATIVE_EXAMPLES: Array<{ category: string; text: string }> = [
   {
@@ -166,6 +191,13 @@ export class EmbeddingInputGuard {
   private lastWarnAt = 0;
 
   constructor(config: MegrezInputGuardConfig = {}) {
+    for (const key of ["onReject", "rejectEmoji", "rejectReply"]) {
+      if (Object.prototype.hasOwnProperty.call(config, key)) {
+        throw new Error(
+          `InputGuard config "${key}" has been removed and is rejected; configure rejection at the channel/caller layer instead.`,
+        );
+      }
+    }
     this.cfg = config;
     let db: DatabaseSync | null = null;
     try {
@@ -195,18 +227,6 @@ export class EmbeddingInputGuard {
 
   get engine(): "decision" | "embedding" | "hybrid" {
     return this.cfg.engine ?? "decision";
-  }
-
-  get onReject(): "silent" | "react" | "reply" {
-    return this.cfg.onReject ?? "silent";
-  }
-
-  get rejectEmoji(): string {
-    return this.cfg.rejectEmoji?.trim() || "38";
-  }
-
-  get rejectReply(): string {
-    return this.cfg.rejectReply?.trim() || "无聊。";
   }
 
   close(): void {
@@ -730,3 +750,83 @@ export class EmbeddingInputGuard {
     }
   }
 }
+
+export class InputGuardService extends Service<MegrezInputGuardConfig> {
+  readonly guard: EmbeddingInputGuard;
+
+  constructor(ctx: Context, config: MegrezInputGuardConfig = {}) {
+    super(ctx, "megrezInputGuardPolicy", true);
+    this.config = config;
+    this.guard = new EmbeddingInputGuard(config);
+    (
+      ctx.root as unknown as { megrezInputGuard?: EmbeddingInputGuard }
+    ).megrezInputGuard = this.guard;
+    if (this.guard.enabled) {
+      this.ctx.middleware(async (session, next) => {
+        if (session.isDirect) return next();
+        if (session.verifiedOwner === true) return next();
+        const { rawText } = resolveMessageRoute(this.ctx, session);
+        if (!rawText) return next();
+        const ext = session as unknown as MegrezSessionExtensions;
+        const platform = session.platform?.trim() ?? "";
+        const accountId = session.selfId?.trim() ?? "";
+        const channelId = (session.guildId || session.channelId || "").trim();
+        const roomId =
+          platform && accountId && channelId
+            ? accountRoomId(platform, accountId, channelId)
+            : undefined;
+        const decision = await evaluateInputGuardOnce(this.guard, session, {
+          roomId,
+          text: rawText,
+          recentGroupLines: ext.megrezRecentGroupLines,
+        });
+        if (!decision.allowed) {
+          logger.info(
+            `InputGuard rejected message in ${roomId ?? "unscoped"} from ${session.userId ?? ""} (reason=${decision.reason}, ${decision.latencyMs}ms)`,
+          );
+          session.signalTurn({
+            action: "reject",
+            reason: `input-guard:${decision.reason}`,
+          });
+          return;
+        }
+        return next();
+      }, true);
+    }
+  }
+
+  get enabled(): boolean {
+    return this.guard.enabled;
+  }
+
+  get engine(): "decision" | "embedding" | "hybrid" {
+    return this.guard.engine;
+  }
+
+  evaluate(
+    opts: Parameters<EmbeddingInputGuard["evaluate"]>[0],
+  ): Promise<InputGuardDecision> {
+    return this.guard.evaluate(opts);
+  }
+
+  protected async stop(): Promise<void> {
+    const root = this.ctx.root as unknown as {
+      megrezInputGuard?: EmbeddingInputGuard;
+    };
+    if (root.megrezInputGuard === this.guard) {
+      delete root.megrezInputGuard;
+    }
+    this.guard.close();
+  }
+}
+
+export const InputGuardPlugin = {
+  name: "megrez-input-guard",
+  apply(ctx: Context, config: MegrezInputGuardConfig = {}): void {
+    if (config.enabled !== true) return;
+    ctx.plugin(
+      InputGuardService as unknown as Plugin.Object<Context, any>,
+      config,
+    );
+  },
+};

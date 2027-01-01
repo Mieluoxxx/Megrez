@@ -70,10 +70,21 @@
 
 - **前置条件**：配置主 Bot `chief` 与至少一个专职 Bot，启动包含 `TeamService` 的 `createMegrezApp`。
 - **操作步骤**：
-  1. 由 Main Bot 调用 `create_bot`、`list_bots`、`delegate_work` 派活，验证非 Main Bot 无法调用 `create_bot` / `stop_bot`。
-  2. 专职 Bot 在委派回合中调用 `ask_back` 触发 `yieldTurn`，由调用方调用 `answer_work` 恢复；调用 `note_bot` 留下静默备注。
+  1. 由当前 CP 任命的 Chief 在获授权回合调用 `create_bot`、`list_bots`、`delegate_work` 派活，验证未获任命的 Bot 无法调用 `create_bot` / `stop_bot`。
+  2. 专职 Bot 在委派回合中调用 `ask_back` 触发 `yieldTurn`，由调用方用 `answer_work(work_id, attempt_id, answer)` 恢复；调用 `note_bot` 留下静默备注。
 - **可观测结果**：
   - 委派任务在 SQLite `coordination.sqlite` 追踪，完工后自动回报调用方；`ask_back` 立即让出回合直到被回复；`note_bot` 不唤醒目标 Bot，仅在其下次自然唤醒回合前静默注入上下文。
+
+### S6.1 跨主机委派与回传（裁决 026、027、030、032、035、038、043、044）
+
+- **前置条件**：两个网关使用独立目录和机器身份，均已在同一个控制平面登记。两边都有 chief 和 saki，B 的主机名为 verify-b。先让 B 离线。
+- **操作步骤与可观测结果**：
+  1. A 执行 `megrez works delegate --from chief --to saki@verify-b --goal '列出缺少的材料' --json`。保存返回的工作号和尝试号。用 `megrez works show <工作号> --json` 查看，邮箱暂存不表示 B 已接单，A 的同名专员不执行。未知主机、私有目标、普通消息夹带派单均不能创建工作。
+  2. B 上线后只在该工作专用会话执行一次。若专员追问，在 A 执行 `megrez works answer <工作号> --from chief --attempt <尝试号> --answer '只查公开资料' --json`。工作号不变、尝试号递增；旧答复和错误发起者均被拒绝。受托专员不能再派单。
+  3. A 离线时让 B 完工；A 恢复后能查到原工作结果。重投相同派单或结果不重复执行或汇报。执行中重启不能重新开工，必须能查到中断状态。未指定房间的 CLI 来源只查账本，不唤醒私聊。
+  4. B 再次离线时派另一单，在 A 执行 `megrez works cancel <工作号> --from chief --attempt <尝试号> --json`。确认前不得显示已取消；B 先收到取消时，迟到的派单不启动。取消不影响其他工作。
+  5. 联邦房间只加入 chief@verify-a。给第 1 步的命令加 `--room <房间号>`，再用同一房间发送另一条消息。等待期间原房间仍可对话；A 离线时让 B 完工，恢复 A 后原房间只有一条对应的工作回报。相同回执重放不新增消息，不属于该房间的 saki 不能指定该房间派单，派单后被移除的成员也不能再向该房间汇报。
+  6. 从真实外部群聊用 `delegate_work` 指定同一远端专员并要求回原群。结果只回原群一次，不进入其他群或私聊。群发送失败不得改变工作结算，也不能显示已送达。
 
 ## S7. QQ OneBot v11 与 Telegram 原生 Koishi 渠道及流式输出（真实 IM）
 
@@ -177,26 +188,30 @@
   - `LifelineService` 提供 `resumeTurn` / `canResume`、`followup`、`removeInboxMessage` 与带 `messageId` 的 `steer`；控制面同步提供 `POST /resume` 与 `POST /followup`。
   - `read_own_chat` 支持无锁只读列出并读取 Mizar `segments` 与结构化 `digest`（修改文件、执行命令），不泄露本地 `!!` 审计命令输出。
 
-## S16. 基于统一信箱的 Bot 间热插话、撤回与协作提示词优化（CLI / 多 Bot）
+## S16. 团队通知、追问和分阶段取消（CLI / 多 Bot）
 
-- **前置条件**：`@mizar/sdk` `v0.4.2` 运行中，团队包含主 Bot（如 `chief`）与至少一个协作 Bot（如 `assistant`）。
+- **前置条件**：隔离网关和具备工具能力的两名非私人 Bot；治理操作需要当前 CP 授权。普通委派与收件人私聊使用不同会话。
 - **操作步骤**：
-  1. 让 `chief` 通过 `delegate_work` 派发耗时任务给 `assistant`；在 `assistant` 执行期间：
-     - 由 `chief` 调用 `note_bot(to="assistant", note="补充条件...", mode="steer")`；
-     - 在 `assistant` 空闲时分别验证 `mode="silent"`（零唤醒）、`mode="steer"`（空闲不误唤醒，回退为静默 note）与 `mode="wake"`（直接唤醒）。
-  2. 在 `chief` 忙碌期间让子 Bot 触发 `ask_back` 或完成回报，确认消息通过 `turn.steer` 步间热投递进入 `chief` 当前回合，不阻塞在 `pendingQueues` 后；若发起自群聊且 `deliver_to="user"`，确认结果直推原群聊。
-  3. 对正在执行或有待领信箱消息的工单调用 `cancel_work(work_id, reason)`，确认工单置为 `cancelled`、中断正在运行该工单的回合、撤回关联的未消费信箱消息（`removeInboxMessage`），并留下取消说明 note。
-  4. 当 `steer` 发生在回合末尾触发 `agent.inbox_deferred` 时，确认后续自动唤醒回合保留安全基础 `sessionMeta`（`botId`/`lifelineKey`/`isGroup`，且群聊不提升 `isOwner`、不泄露旧 `delegatedWorkId`）。
+  1. 向空闲 Bot 依次发送 silent、steer、wake。另在忙碌时发一次 steer，并在隔离链路中重放确认丢失的情况。
+  2. 让两个任务都向同一 Bot 派发，在其中一件中追问。以工作号和尝试号答复，重复上一尝试的答复和取消，再取消当前尝试。观察原群、其他账号、线程以及私聊。
+  3. 接收方处理中断时核对取消状态。对明确退出和结果未知的两种情形分别重查；另对指定 Bot 执行紧急停止，检查其他 Bot 的会话。
 - **可观测结果**：
-  - `note_bot` 按 `silent`/`steer`/`wake` 准确路由，`steer` 在忙碌态返回带 `#messageId` 的实时注入回执。
-  - `TEAM_RULES` / `MAIN_BOT_RULES` / `BASE_LIFELINE_RULES` 保持静态前缀缓存友好，并明确说明自包含委派目标、信箱热插话、阻塞性 `ask_back`、结果合成与禁止循环轮询。
-  - `stop_bot` 同步返回 `retractedInbox` 数量。
+  - silent 只存备注；空闲、无能力或明确拒绝的 steer 不写备注也不唤醒。确认未知不再投递。wake 在明确未执行时才能启动下一轮。
+  - 工作使用 `work:<工作号>`，问答保持在该工作。过期答复、错尝试、同名新 UUID 不得接管。追问和结果的交付分别记账，回到原账号原线程，未知不得补发。
+  - `cancel_work(work_id, attempt_id, reason?)` 先锁定尝试，未确认时为 cancelling。只有确认未启动或真实退出才是 cancelled。取消 B 不能停止 A 或清空用户私聊。紧急停止和清队是不同操作。
 
 ## S16a. 后台唤醒不抢跑下一条消息（Agent / CLI）
 
 - **前置条件**：隔离网关、独立工作目录与会话，Mizar 0.4.4。分别验证引擎先就绪和默认启动；每轮只注册一份事件订阅。
 - **操作步骤**：首轮开始回复后发送第二条，在首轮结束前插话并取消首轮，保留队列。观察插话推迟事件，在收尾期间用 followup 唤醒。分别让前台收尾先结束、后台先结束，以及两个后台回合连续执行。
 - **可观测结果**：收尾或后台仍占用时第二条保持排队；最后一方释放后第二条只启动一次，正常完成，队列归零，无 session is already running。没有观察到推迟和自主唤醒事件不能算通过。
+
+## S16b. 持久队列、恢复和未知确认（网关 / CLI）
+
+- **前置条件**：使用全新临时 HOME、运行目录和工作区，禁用真实渠道。确认私有 socket、进程和目录归属；保留每条输入的唯一标识。
+- **操作步骤**：同一会话同时提交至少三条消息，在第一条执行期间只读查询 pending_queue，记录 rowid 和状态。分别观察正常排空、清队与提升交错、领取后中断再用同一目录重启。用另一个 Bot 检查会话隔离。
+- **可观测结果**：正常队列按持久接收顺序处理，收尾前不得并行启动。清队仅确认成功移除的项，提升期间以实际确认结算。重启后仅恢复仍可证明身份与权限的待领项，越权或换代的项为 failed；中断的执行中项或丢失确认的插话为 unknown，不能自动重放。每条均须在历史、回执或剩余记录中可对账。
+- **正常停机对照**：在私有控制接口同时发多条聊天和普通消息，确认队列形成后请求 shutdown。尚在等待的流必须得到明确结束或结果未确认；普通 RPC 未确认时返回 HTTP 503 和 result_unknown，不得断开成空响应。核对首轮的收尾记录，重新启动后比对每个编号，不能遗漏首轮、重复发送或自动重用失效的主人身份。
 
 ## S17. 自治主机 Herdr 直连桥接、`herdr-core` 信任发现与跨机群组协同
 

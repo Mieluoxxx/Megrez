@@ -1,15 +1,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import type { HistoryMessage, ImageAttachment } from "@mizar/sdk";
+import type { HistoryMessage, ImageAttachment, ReasoningEffort } from "@mizar/sdk";
 import type { Context } from "cordis";
 
 import { AGY_RUNTIME, prepareAgyWorkspace } from "./identity/agy.js";
 import { expandHomePath } from "./config.js";
+import { VALID_REASONING_EFFORTS } from "./bot-config/values.js";
 import { Logger, Service } from "./runtime.js";
 import type { TurnSink } from "./turn-sink.js";
 import type { ActiveSessionMeta } from "./agent/session-context.js";
@@ -27,8 +29,16 @@ const MEGREZ_MCP_SERVER_NAME = "megrez";
 export interface AgyModelEntry {
   id: string;
   name: string;
-  reasoningEfforts: string[];
+  reasoningEfforts: ReasoningEffort[];
   supportsReasoning: boolean;
+}
+
+export interface AgyTurnRestrictions {
+  hostToolsAllowed: boolean;
+  readOnly: boolean;
+  restrictToWorkspace: boolean;
+  allowedRoots: string[];
+  cwd: string;
 }
 
 export type AgyPermissionHandler = (req: {
@@ -80,6 +90,7 @@ interface AgySessionSetup {
   systemPrompt?: string;
   profile?: string;
   discovery?: ActiveSessionMeta;
+  restrictions?: AgyTurnRestrictions;
 }
 
 interface AgySessionRecord {
@@ -115,6 +126,8 @@ function promptBlocks(text: string, images: ImageAttachment[] = []) {
 
 interface ActiveTurnContext {
   sessionId: string;
+  cwd: string;
+  restrictions?: AgyTurnRestrictions;
   steers: Array<Promise<PromptResponse>>;
   pendingInput?: number;
   cancellation: AbortController;
@@ -187,31 +200,192 @@ function extractToolContent(raw: unknown): string {
   return "";
 }
 
+function convertMcpHeaders(raw: unknown): Array<{ name: string; value: string }> {
+  if (Array.isArray(raw)) {
+    const out: Array<{ name: string; value: string }> = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.name === "string" && typeof entry.value === "string") {
+        out.push({ name: entry.name, value: entry.value });
+      }
+    }
+    return out;
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw as Record<string, unknown>)
+      .filter(([, value]) => typeof value === "string")
+      .map(([name, value]) => ({ name, value: String(value) }));
+  }
+  return [];
+}
+
+function acpEffortToDomain(raw: unknown): ReasoningEffort | null {
+  const value = String(raw ?? "").trim();
+  if (!value) return null;
+  const lower = value.toLowerCase();
+  if (lower === "none") return "off";
+  return (VALID_REASONING_EFFORTS as readonly string[]).includes(lower)
+    ? (lower as ReasoningEffort)
+    : null;
+}
+
+const READ_ONLY_ACP_KINDS = new Set(["read", "search", "think", "fetch"]);
+const WRITE_ACP_KINDS = new Set(["edit", "delete", "move", "execute"]);
+
+function restrictionSignature(restrictions: AgyTurnRestrictions | undefined): string {
+  if (!restrictions) return "";
+  return JSON.stringify({
+    hostToolsAllowed: restrictions.hostToolsAllowed,
+    readOnly: restrictions.readOnly,
+    restrictToWorkspace: restrictions.restrictToWorkspace,
+    cwd: path.resolve(restrictions.cwd),
+    allowedRoots: [...restrictions.allowedRoots].map((root) => path.resolve(root)).sort(),
+  });
+}
+
+function collectAcpPaths(raw: unknown, out: string[]): void {
+  if (!raw) return;
+  if (Array.isArray(raw)) {
+    for (const item of raw) collectAcpPaths(item, out);
+    return;
+  }
+  if (typeof raw !== "object") return;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      typeof value === "string" &&
+      /^(path|file_?path|target_?file|target|directory|cwd|workspace_?root)$/i.test(key)
+    ) {
+      out.push(value);
+      continue;
+    }
+    if (value && typeof value === "object") collectAcpPaths(value, out);
+  }
+}
+
+function isWithinRoot(target: string, root: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function canonicalizePolicyPath(target: string): string | null {
+  const abs = path.resolve(target);
+  let cursor = abs;
+  const suffix: string[] = [];
+  while (true) {
+    let exists = false;
+    try {
+      lstatSync(cursor);
+      exists = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+    }
+    if (exists) {
+      try {
+        const real = realpathSync(cursor);
+        return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return null;
+    suffix.push(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
+function resolvePermissionPath(rawPath: string, cwd: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  let candidate: string;
+  if (/^file:/i.test(trimmed)) {
+    try {
+      candidate = fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    return null;
+  } else {
+    const expanded = expandHomePath(trimmed);
+    candidate = path.isAbsolute(expanded)
+      ? expanded
+      : path.resolve(cwd, expanded);
+  }
+  return canonicalizePolicyPath(candidate);
+}
+
+function permissionAllowedByRestrictions(
+  turn: ActiveTurnContext,
+  params: Record<string, unknown>,
+): boolean {
+  const restrictions = turn.restrictions;
+  if (!restrictions) return false;
+  if (!restrictions.hostToolsAllowed) return false;
+  const toolCall = params.toolCall as Record<string, unknown> | undefined;
+  const kindRaw = toolCall?.kind ?? params.kind;
+  if (typeof kindRaw !== "string") return false;
+  const kind = kindRaw.trim().toLowerCase();
+  const readOnlyKind = READ_ONLY_ACP_KINDS.has(kind);
+  const writeKind = WRITE_ACP_KINDS.has(kind);
+  if (!readOnlyKind && !writeKind) return false;
+  if (restrictions.readOnly && !readOnlyKind) return false;
+  if (!restrictions.restrictToWorkspace) return true;
+  if (kind === "execute") return false;
+  const paths: string[] = [];
+  collectAcpPaths(toolCall?.rawInput, paths);
+  collectAcpPaths(params.rawInput, paths);
+  collectAcpPaths(toolCall?.locations, paths);
+  collectAcpPaths(params.locations, paths);
+  if (paths.length === 0) {
+    return kind === "search" || kind === "think" || kind === "fetch";
+  }
+  const realRoots = restrictions.allowedRoots
+    .map((root) => canonicalizePolicyPath(root))
+    .filter((root): root is string => Boolean(root));
+  if (realRoots.length === 0) return false;
+  for (const rawPath of paths) {
+    const realPath = resolvePermissionPath(rawPath, restrictions.cwd);
+    if (!realPath) return false;
+    if (!realRoots.some((root) => isWithinRoot(realPath, root))) return false;
+  }
+  return true;
+}
+
 function parseConfigOptions(
   configOptions?: unknown,
   availableModels?: unknown,
 ): {
   models: AgyModelEntry[];
-  efforts: string[];
+  efforts: ReasoningEffort[];
+  thoughtLevelValues: Partial<Record<ReasoningEffort, string>>;
   currentModel: string | null;
-  currentThoughtLevel: string | null;
+  currentThoughtLevel: ReasoningEffort | null;
 } {
   const opts = Array.isArray(configOptions) ? (configOptions as Array<Record<string, unknown>>) : [];
   const findOpt = (cat: string) => opts.find((o) => o.id === cat || o.category === cat);
   const modelOpt = findOpt("model");
   const thoughtOpt = findOpt("thought_level");
 
-  const efforts = Array.isArray(thoughtOpt?.options)
-    ? (thoughtOpt.options as Array<unknown>)
-        .map((o) =>
-          String(
-            o && typeof o === "object"
-              ? (o as Record<string, unknown>).value ?? (o as Record<string, unknown>).id ?? ""
-              : o ?? "",
-          ).toLowerCase(),
-        )
-        .filter(Boolean)
-    : [];
+  const efforts: ReasoningEffort[] = [];
+  const thoughtLevelValues: Partial<Record<ReasoningEffort, string>> = {};
+  if (Array.isArray(thoughtOpt?.options)) {
+    for (const o of thoughtOpt.options as Array<unknown>) {
+      const rawValue = String(
+        o && typeof o === "object"
+          ? (o as Record<string, unknown>).value ?? (o as Record<string, unknown>).id ?? ""
+          : o ?? "",
+      ).trim();
+      const domain = acpEffortToDomain(rawValue);
+      if (!domain) continue;
+      if (!efforts.includes(domain)) {
+        efforts.push(domain);
+        thoughtLevelValues[domain] = rawValue;
+      }
+    }
+  }
 
   let models: AgyModelEntry[] = [];
   if (Array.isArray(modelOpt?.options) && modelOpt.options.length > 0) {
@@ -243,8 +417,9 @@ function parseConfigOptions(
   return {
     models,
     efforts,
+    thoughtLevelValues,
     currentModel: modelOpt?.currentValue ? String(modelOpt.currentValue) : null,
-    currentThoughtLevel: thoughtOpt?.currentValue ? String(thoughtOpt.currentValue).toLowerCase() : null,
+    currentThoughtLevel: acpEffortToDomain(thoughtOpt?.currentValue),
   };
 }
 
@@ -301,6 +476,7 @@ export class AgyService extends Service<AgyServiceConfig> {
   private readonly pending = new Map<number, PendingRpc>();
   private readonly sessions = new Map<string, AgySessionRecord>();
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
+  private readonly restrictionsBySession = new Map<string, AgyTurnRestrictions>();
   private readonly mcpSessionBindings = new Map<string, McpBinding>();
   private idleHibernateTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly idleTimeoutMs: number;
@@ -337,6 +513,7 @@ export class AgyService extends Service<AgyServiceConfig> {
     if (this.activeTurns.has(sessionId)) return;
     this.sessions.delete(sessionId);
     this.usageBySession.delete(sessionId);
+    this.restrictionsBySession.delete(sessionId);
     for (const [key, binding] of this.mcpSessionBindings) {
       if (binding.sessionId === sessionId) this.mcpSessionBindings.delete(key);
     }
@@ -419,13 +596,6 @@ export class AgyService extends Service<AgyServiceConfig> {
     this.activeTurns.clear();
   }
 
-  private resolveFallbackSessionId(): string | null {
-    // Only fall back when unambiguously running a single turn; fail closed under concurrency.
-    if (this.activeTurns.size !== 1) return null;
-    const only = this.activeTurns.keys().next();
-    return only.done ? null : only.value;
-  }
-
   private touchIdleHibernation(): void {
     if (this.idleHibernateTimer) {
       clearTimeout(this.idleHibernateTimer);
@@ -462,9 +632,83 @@ export class AgyService extends Service<AgyServiceConfig> {
     return Boolean(sessionId && this.activeTurns.has(sessionId));
   }
 
-  isSessionLoaded(sessionId: string, profile: string): boolean {
+  setSessionRestrictions(
+    sessionId: string,
+    restrictions: AgyTurnRestrictions | undefined,
+  ): void {
+    if (restrictions) this.restrictionsBySession.set(sessionId, restrictions);
+    else this.restrictionsBySession.delete(sessionId);
+  }
+
+  supportsHttpMcp(): boolean {
+    return Boolean(!this.capabilities || this.capabilities.mcpCapabilities?.http);
+  }
+
+  private async externalMcpServers(): Promise<Array<Record<string, unknown>>> {
+    const mizar = (this.ctx as unknown as {
+      mizar?: {
+        mcp?: {
+          buildMergedServers(): Promise<{ servers: Record<string, unknown> }>;
+        };
+      };
+    }).mizar;
+    if (!mizar?.mcp) return [];
+    const { servers } = await mizar.mcp.buildMergedServers();
+    const out: Array<Record<string, unknown>> = [];
+    for (const [name, rawCfg] of Object.entries(servers)) {
+      if (name === MEGREZ_MCP_SERVER_NAME) {
+        throw new Error(
+          `MCP server "${name}" conflicts with the Megrez in-process MCP server`,
+        );
+      }
+      const cfg = (rawCfg ?? {}) as Record<string, unknown>;
+      const url = typeof cfg.url === "string" ? cfg.url.trim() : "";
+      if (!url) continue;
+      const headers = convertMcpHeaders(cfg.headers);
+      out.push({
+        type: "http",
+        name,
+        url,
+        ...(headers.length ? { headers } : {}),
+      });
+    }
+    return out;
+  }
+
+  isSessionLoaded(
+    sessionId: string,
+    profile: string,
+    restrictions?: AgyTurnRestrictions,
+  ): boolean {
     const rec = this.sessions.get(sessionId);
-    return Boolean(rec?.loaded && rec.setup?.profile === profile);
+    return Boolean(
+      rec?.loaded &&
+        rec.setup?.profile === profile &&
+        restrictionSignature(rec.setup?.restrictions) === restrictionSignature(restrictions),
+    );
+  }
+
+  async applyTurnRestrictions(
+    sessionId: string,
+    restrictions: AgyTurnRestrictions,
+  ): Promise<void> {
+    const rec = this.sessions.get(sessionId);
+    if (!rec) throw new Error("Antigravity session record not found");
+    if (restrictionSignature(rec.setup?.restrictions) === restrictionSignature(restrictions)) {
+      this.restrictionsBySession.set(sessionId, restrictions);
+      return;
+    }
+    if (this.isSessionActive(sessionId)) {
+      throw new Error("Cannot change Antigravity session restrictions while a turn is active");
+    }
+    if (this.capabilities && !this.capabilities.loadSession) {
+      throw new Error("Antigravity cannot apply changed session restrictions (session/load unsupported); start a new Part");
+    }
+    const setup: AgySessionSetup = { ...(rec.setup ?? {}), restrictions };
+    await this.setupSession("session/load", { sessionId, cwd: rec.cwd }, setup, rec.handoff);
+    rec.setup = setup;
+    rec.loaded = true;
+    this.restrictionsBySession.set(sessionId, restrictions);
   }
 
   getContextPressure(sessionId?: string | null): { estimatedTokens: number; contextWindow: number } {
@@ -522,6 +766,12 @@ export class AgyService extends Service<AgyServiceConfig> {
       res.end(JSON.stringify({ error: "method_not_allowed" }));
       return;
     }
+    const bindingHeader = req.headers["x-megrez-session-binding"];
+    if (typeof bindingHeader !== "string" || bindingHeader !== binding.id) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_session_binding" }));
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     let body: { id?: unknown; method?: string; params?: Record<string, unknown> };
@@ -556,12 +806,17 @@ export class AgyService extends Service<AgyServiceConfig> {
           serverInfo: { name: MEGREZ_MCP_SERVER_NAME, version: "1.0.0" },
         });
       }
-      const header = req.headers["x-megrez-session-binding"];
-      const bound = header === binding.id || (!header && binding.sessionId === this.resolveFallbackSessionId());
-      const sid = bound && binding.sessionId && this.isSessionActive(binding.sessionId) ? binding.sessionId : null;
+      const sid = binding.sessionId && this.isSessionActive(binding.sessionId) ? binding.sessionId : null;
       if (body.method === "tools/list") {
-        const scope = sid ? this.ctx.sessionContext.get("agy", sid) : bound ? binding.discovery : undefined;
-        const defs = scope ? this.ctx.agentTools.visible(scope) : [];
+        const scope = sid
+          ? this.ctx.sessionContext.get("agy", sid) ?? binding.discovery
+          : binding.discovery;
+        if (!scope) {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_session_binding" }));
+          return;
+        }
+        const defs = this.ctx.agentTools.visible(scope);
         const tools = defs
           .map((d) => ({
             name: d.name,
@@ -571,6 +826,11 @@ export class AgyService extends Service<AgyServiceConfig> {
         return reply({ tools });
       }
       if (body.method === "tools/call") {
+        if (!sid || !this.ctx.sessionContext.get("agy", sid)) {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_session_binding" }));
+          return;
+        }
         const name = String(body.params?.name ?? "");
         const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
         const out = await this.ctx.agentTools.invoke("agy", {
@@ -593,7 +853,7 @@ export class AgyService extends Service<AgyServiceConfig> {
     setup: AgySessionSetup,
     handoff?: string,
   ) {
-    const { systemPrompt, discovery } = setup;
+    const { systemPrompt, discovery, restrictions } = setup;
     if (systemPrompt && !this.capabilities?._meta?.antigravity?.systemPrompt?.append) {
       throw new Error("Antigravity ACP does not support system prompt append; cannot apply the Bot identity");
     }
@@ -601,16 +861,32 @@ export class AgyService extends Service<AgyServiceConfig> {
     const auth = "Bearer " + crypto.randomBytes(32).toString("hex");
     const binding: McpBinding = { id: crypto.randomUUID(), discovery };
     this.mcpSessionBindings.set(auth, binding);
-    const mcpServers = this.mcpUrl && (!this.capabilities || this.capabilities.mcpCapabilities?.http) ? [{
-      type: "http",
-      name: MEGREZ_MCP_SERVER_NAME,
-      url: this.mcpUrl,
-      headers: [
-        { name: "Authorization", value: auth },
-        { name: "X-Megrez-Session-Binding", value: binding.id },
-      ],
-    }] : [];
+    const mcpServers: Array<Record<string, unknown>> = [];
     try {
+      if (this.supportsHttpMcp()) {
+        if (this.mcpUrl) {
+          mcpServers.push({
+            type: "http",
+            name: MEGREZ_MCP_SERVER_NAME,
+            url: this.mcpUrl,
+            headers: [
+              { name: "Authorization", value: auth },
+              { name: "X-Megrez-Session-Binding", value: binding.id },
+            ],
+          });
+        }
+        const externalAllowed = Boolean(
+          restrictions &&
+            restrictions.hostToolsAllowed &&
+            !restrictions.readOnly &&
+            !restrictions.restrictToWorkspace,
+        );
+        if (externalAllowed) {
+          for (const server of await this.externalMcpServers()) {
+            mcpServers.push(server);
+          }
+        }
+      }
       const reply = await this.acpRequest(method, { ...params, mcpServers, _meta }, 30_000) as { sessionId?: string } | null;
       const sessionId = params.sessionId ?? reply?.sessionId;
       if (!sessionId) throw new Error("agy acp session/new returned no sessionId");
@@ -834,7 +1110,7 @@ export class AgyService extends Service<AgyServiceConfig> {
       const ask = turn?.sink?.requestApproval;
       const once = options.find((o) => o?.kind === "allow_once" && o.optionId);
       let result: Awaited<ReturnType<AgyPermissionHandler>> = { outcome: { outcome: "cancelled" } };
-      if (turn && !turn.waitingApproval && !turn.cancellation?.signal.aborted && (handler || (ask && once))) {
+      if (turn && !turn.waitingApproval && !turn.cancellation?.signal.aborted && (handler || (ask && once)) && permissionAllowedByRestrictions(turn, params)) {
         turn.waitingApproval = true;
         const requestId = String(id);
         const tool = params.toolCall as { title?: string; rawInput?: unknown } | undefined;
@@ -936,21 +1212,27 @@ export class AgyService extends Service<AgyServiceConfig> {
     }
   }
 
-  private async configureSession(rec: AgySessionRecord, model?: string, effort?: string) {
-    for (const [configId, field, value] of [
-      ["model", "currentModel", model],
-      ["thought_level", "currentThoughtLevel", effort],
-    ] as const) {
-      if (!value || rec.catalog?.[field] === value) continue;
-      const reply = await this.acpRequest("session/set_config_option", { sessionId: rec.sessionId, configId, value }, 15_000);
+  private async configureSession(rec: AgySessionRecord, model?: string, effort?: ReasoningEffort) {
+    if (model && rec.catalog?.currentModel !== model) {
+      const reply = await this.acpRequest("session/set_config_option", { sessionId: rec.sessionId, configId: "model", value: model }, 15_000);
       this.updateCatalogFromReply(rec, reply);
-      if (rec.catalog?.[field] !== value) throw new Error("Antigravity did not confirm " + configId + "=" + value);
+      if (rec.catalog?.currentModel !== model) throw new Error("Antigravity did not confirm model=" + model);
+    }
+    if (effort && rec.catalog?.currentThoughtLevel !== effort) {
+      if (!rec.catalog?.efforts.includes(effort)) {
+        throw new Error("Antigravity does not advertise thought_level=" + effort);
+      }
+      const value = rec.catalog.thoughtLevelValues[effort];
+      if (!value) throw new Error("Antigravity thought_level=" + effort + " has no ACP wire value");
+      const reply = await this.acpRequest("session/set_config_option", { sessionId: rec.sessionId, configId: "thought_level", value }, 15_000);
+      this.updateCatalogFromReply(rec, reply);
+      if (rec.catalog?.currentThoughtLevel !== effort) throw new Error("Antigravity did not confirm thought_level=" + effort);
     }
   }
 
   private handleNotification(method: string, params: Record<string, unknown>): void {
     if (method !== "session/update") return;
-    const sid = String(params.sessionId ?? this.resolveFallbackSessionId() ?? "");
+    const sid = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     if (!sid) return;
     const rec = this.ensureSessionRecord(sid);
     const update = (params.update ?? {}) as Record<string, unknown>;
@@ -1121,8 +1403,8 @@ export class AgyService extends Service<AgyServiceConfig> {
     await this.ensureStarted();
     const cwd = path.resolve(expandHomePath(opts.cwd));
     if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
-    const { systemPrompt, profile, discovery } = opts;
-    const sid = await this.setupSession("session/new", { cwd }, { systemPrompt, profile, discovery }, opts.handoff);
+    const { systemPrompt, profile, discovery, restrictions } = opts;
+    const sid = await this.setupSession("session/new", { cwd }, { systemPrompt, profile, discovery, restrictions }, opts.handoff);
     const rec = this.ensureSessionRecord(sid, cwd);
     rec.loaded = true;
     return { sessionId: sid };
@@ -1133,13 +1415,23 @@ export class AgyService extends Service<AgyServiceConfig> {
     const cwd = path.resolve(expandHomePath(opts.cwd));
     const rec = this.ensureSessionRecord(opts.sessionId, cwd);
     while (rec.loadPromise) await rec.loadPromise;
-    if (rec.loaded && (!opts.systemPrompt || opts.systemPrompt === rec.setup?.systemPrompt)) return;
-    if (this.isSessionActive(opts.sessionId)) throw new Error("Cannot reload an active Antigravity session");
+    const sameRestrictions =
+      opts.restrictions === undefined ||
+      restrictionSignature(opts.restrictions) === restrictionSignature(rec.setup?.restrictions);
+    if (
+      rec.loaded &&
+      (!opts.systemPrompt || opts.systemPrompt === rec.setup?.systemPrompt) &&
+      (!opts.profile || opts.profile === rec.setup?.profile) &&
+      sameRestrictions
+    ) return;
+    if (this.isSessionActive(opts.sessionId)) throw new Error("Cannot refresh an active Antigravity session; start a new Part or reopen it after the turn finishes");
     const setup = opts.systemPrompt
-      ? { systemPrompt: opts.systemPrompt, profile: opts.profile, discovery: opts.discovery }
-      : rec.setup ?? {};
+      ? { systemPrompt: opts.systemPrompt, profile: opts.profile, discovery: opts.discovery, restrictions: opts.restrictions ?? rec.setup?.restrictions }
+      : { ...(rec.setup ?? {}), restrictions: opts.restrictions ?? rec.setup?.restrictions };
 
-    if (this.capabilities && !this.capabilities.loadSession) throw new Error("Antigravity does not support session/load");
+    if (this.capabilities && !this.capabilities.loadSession) {
+      throw new Error("Antigravity cannot refresh identity/hook/skills in this session (session/load unsupported); start a new Part to apply changes");
+    }
     rec.loaded = false;
     rec.catalog = undefined;
     rec.commands = undefined;
@@ -1197,12 +1489,12 @@ export class AgyService extends Service<AgyServiceConfig> {
     return { messages: slice, lastSeq };
   }
 
-  async steerTurn(sessionId: string, text: string, images?: ImageAttachment[], metadata?: Record<string, unknown>): Promise<boolean> {
+  async steerTurn(sessionId: string, text: string, images?: ImageAttachment[], metadata?: Record<string, unknown>): Promise<"accepted" | "rejected" | "injection_failed"> {
     const turn = this.activeTurns.get(sessionId);
     const rec = this.sessions.get(sessionId);
-    if (!turn || !rec || turn.pendingInput !== undefined || !this.supportsSteer(sessionId, Boolean(images?.length))) return false;
+    if (!turn || !rec || turn.pendingInput !== undefined || !this.supportsSteer(sessionId, Boolean(images?.length))) return "rejected";
     const prompt = promptBlocks(text, images);
-    if (!prompt.length) return false;
+    if (!prompt.length) return "rejected";
     this.resetTurnIdleTimer(turn);
     const index = rec.messages.length;
     turn.pendingInput = index;
@@ -1210,16 +1502,14 @@ export class AgyService extends Service<AgyServiceConfig> {
     const input = this.pushMessage(rec, { role: "user", content: text, metadata, ...(images?.length ? { images } : {}) });
     const pending = this.acpRequest("session/prompt", { sessionId, prompt }, 0) as Promise<PromptResponse>;
     turn.steers.push(pending);
-    let accepted = false;
     try {
       const result = await pending;
-      accepted = result.stopReason === "end_turn";
-      if (accepted) {
+      if (result.stopReason === "end_turn") {
         turn.sink?.onSteerApplied?.({ sessionId, turn: 1, seq: input.seq, text, tsMs: input.ts, images });
+        return "accepted";
       }
-      return accepted;
+      return "injection_failed";
     } finally {
-      if (!accepted && rec.messages[index] === input) rec.messages.splice(index, 1);
       turn.pendingInput = undefined;
     }
   }
@@ -1253,7 +1543,8 @@ export class AgyService extends Service<AgyServiceConfig> {
     reminderNotice?: { source: string; text: string };
     images?: ImageAttachment[];
     model?: string;
-    reasoningEffort?: string;
+    reasoningEffort?: ReasoningEffort;
+    restrictions?: AgyTurnRestrictions;
     sink?: TurnSink | null;
   }): Promise<AgyRunTurnResult> {
     await this.ensureStarted();
@@ -1262,6 +1553,8 @@ export class AgyService extends Service<AgyServiceConfig> {
       await this.ensureSessionLoaded({ sessionId: opts.sessionId, cwd: opts.cwd });
     }
 
+    const restrictions = opts.restrictions ?? this.restrictionsBySession.get(opts.sessionId);
+    if (restrictions) await this.applyTurnRestrictions(opts.sessionId, restrictions);
     if (this.activeTurns.has(opts.sessionId)) throw new Error("Antigravity session is already busy");
     if (opts.images?.length && !this.capabilities?.promptCapabilities?.image) {
       throw new Error("Antigravity did not advertise image input");
@@ -1298,6 +1591,8 @@ export class AgyService extends Service<AgyServiceConfig> {
     let timedOut = false;
     const turnCtx: ActiveTurnContext = {
       sessionId: opts.sessionId,
+      cwd: path.resolve(expandHomePath(opts.cwd)),
+      restrictions,
       cancellation: new AbortController(),
       steers: [],
       sink: opts.sink,
@@ -1368,6 +1663,7 @@ export class AgyService extends Service<AgyServiceConfig> {
       if (this.activeTurns.get(opts.sessionId) === turnCtx) {
         this.activeTurns.delete(opts.sessionId);
       }
+      this.restrictionsBySession.delete(opts.sessionId);
       this.touchIdleHibernation();
     }
   }

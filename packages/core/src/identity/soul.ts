@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { resolveMegrezHome } from "../config.js";
 import { atomicWriteUtf8 } from "../storage/atomic-text.js";
@@ -23,4 +23,16 @@ export function readSoul(id: string): string | null {
 
 export function writeSoul(id: string, content: string): void {
   atomicWriteUtf8(soulPath(id), content);
+}
+
+export function deleteSoul(id: string): boolean {
+  let file: string;
+  try {
+    file = soulPath(id);
+  } catch {
+    return false;
+  }
+  if (!existsSync(file)) return false;
+  rmSync(file, { force: true });
+  return true;
 }

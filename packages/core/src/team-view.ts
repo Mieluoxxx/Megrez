@@ -180,7 +180,7 @@ export async function collectTeams(
     let personalMemCount = 0;
     const personalTopics = new Set<string>();
     for (const e of allEntries) {
-      if (e.scope === "room" && e.targetId) {
+      if (e.scope === "channel" && e.targetId) {
         let bucket = roomMemCounts.get(e.targetId);
         if (!bucket) {
           bucket = { count: 0, topics: new Set() };
@@ -188,7 +188,7 @@ export async function collectTeams(
         }
         bucket.count += 1;
         if (e.topic) bucket.topics.add(e.topic);
-      } else if (e.scope === "team" || e.scope === "user") {
+      } else if (e.scope === "global") {
         personalMemCount += 1;
         if (e.topic) personalTopics.add(e.topic);
       }
