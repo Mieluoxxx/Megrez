@@ -15,23 +15,30 @@ interface ControlDispatch extends RoomDispatch {
 }
 
 export function dispatchControlRoom(
-  plane: Pick<MegrezControlPlane, "getHost" | "enqueueMailbox" | "appendRoomMessage">,
+  plane: Pick<MegrezControlPlane, "getHost" | "getRoom" | "enqueueMailbox" | "appendRoomMessage">,
   dispatch: ControlDispatch,
 ) {
-  const { room, roomId, text, userMessage, recentContext, targets, parseAddress, stopped, callHost, broadcast } = dispatch;
+  const { room, roomId, text, userMessage, memory, question, targets, parseAddress, stopped, callHost, broadcast } = dispatch;
   const queued: string[] = [];
   const replies: FederatedRoomMessage[] = [];
 
   const tasks = targets.map(async (memberAddr) => {
     const { botId, hostId } = parseAddress(memberAddr);
+    const packet = memory.context(question, memberAddr);
     const host = plane.getHost(hostId);
     const turnPayload = {
       bot_id: botId,
       room_id: roomId,
       room_name: room.name,
+      anchor_host: room.anchorHost,
       from: `${userMessage.senderName} (${userMessage.sender})`,
       text,
-      recent_context: recentContext,
+      message_seq: userMessage.seq,
+      message_id: userMessage.id,
+      memory_event: packet.event,
+      memory_hints: question.hints,
+      memory_evidence: packet.evidence,
+      recent_context: packet.context,
     };
     if (!host || !host.online || !host.preferredIp || !host.apiToken) {
       plane.enqueueMailbox({
@@ -60,6 +67,7 @@ export function dispatchControlRoom(
       member: memberAddr,
     });
 
+    let received = false;
     try {
       const res = await callHost({
         host: host.preferredIp,
@@ -69,9 +77,11 @@ export function dispatchControlRoom(
         params: turnPayload,
         timeoutMs: 120_000,
       });
+      received = true;
       if (stopped()) return;
+      if (!plane.getRoom(roomId)?.members.includes(memberAddr)) return;
       const body = String(res?.text || "").trim();
-      if (body && !body.includes("[PASS]")) {
+      if (!res?.error && body && !body.includes("[PASS]")) {
         replies.push(
           plane.appendRoomMessage(roomId, {
             sender: memberAddr,
@@ -81,6 +91,7 @@ export function dispatchControlRoom(
             text: body,
           }),
         );
+        memory.complete(roomId, packet, memberAddr, body, String(replies.at(-1)!.seq));
       } else if (res?.error) {
         replies.push(
           plane.appendRoomMessage(roomId, {
@@ -91,9 +102,12 @@ export function dispatchControlRoom(
             text: `[Error ${memberAddr}]: ${res.error}`,
           }),
         );
+      } else if (res?.ok) {
+        memory.complete(roomId, packet, memberAddr, "");
       }
     } catch (err) {
-      if (stopped()) return;
+      if (received) throw err;
+      if (stopped() || !plane.getRoom(roomId)?.members.includes(memberAddr)) return;
       plane.enqueueMailbox({
         targetHost: hostId,
         targetBot: botId,

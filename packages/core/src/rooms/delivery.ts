@@ -1,11 +1,14 @@
 import type { FederatedRoomMessage, FederatedRoomRecord } from "../federation.js";
 
+import type { GroupMemory } from "../group-memory/store.js";
+
 export interface RoomDispatch {
   room: FederatedRoomRecord;
   roomId: string;
   text: string;
   userMessage: FederatedRoomMessage;
-  recentContext: string;
+  memory: GroupMemory;
+  question: ReturnType<GroupMemory["begin"]>;
   targets: string[];
   parseAddress: (member: string) => { botId: string; hostId: string };
   stopped: () => boolean;

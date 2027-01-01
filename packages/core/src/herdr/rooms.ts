@@ -48,13 +48,14 @@ export function dispatchRoomRpc(
   const roomId = String(params.room_id ?? currentRoom ?? "");
   switch (method) {
     case "room.create":
-    case "room.update_members": {
-      const members = Array.isArray(params.members) ? params.members.map(String) : [];
-      const room = method === "room.create"
-        ? fed.createRoom({ name: String(params.name ?? ""), members })
-        : fed.updateRoomMembers(roomId, members);
-      return { ok: true, room };
+      return { ok: true, room: fed.createRoom(params) };
+    case "room.memory": {
+      const bound = currentRoom || roomId;
+      if (!fed.getRoom(bound)) throw new Error("Unknown room");
+      return fed.groupMemory.manage(bound, params);
     }
+    case "room.update":
+      return { ok: true, room: fed.updateRoom(currentRoom || roomId, params) };
     case "room.delete":
       return { ok: true, deleted: fed.deleteRoom(String(params.room_id ?? "")) };
     case "room.history":

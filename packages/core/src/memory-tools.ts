@@ -1,3 +1,4 @@
+import { channelScope } from "./group-memory/store.js";
 import type { Context } from "cordis";
 
 import type { MemoryScope, MemoryStore } from "./memory.js";
@@ -110,6 +111,15 @@ export async function registerMemoryTools(
           return { text: auth.error, isError: true };
         }
         try {
+          if (auth.scope === "room" && auth.targetId) {
+            if (auth.targetId.startsWith("fed:")) return { text: "Propose project decisions in the room settings.", isError: true };
+            const scope = channelScope(tctx.botId || "chief", auth.targetId);
+            const text = String(args.content ?? "").trim();
+            if (!text || text.length > 400 || !host.index.groups.decisions.propose(scope, text, "bot:" + tctx.botId)) {
+              return { text: "No new proposal: duplicate, sensitive or invalid content.", isError: true };
+            }
+            return { text: "Group knowledge proposed, pending human confirmation." };
+          }
           const res = await host.service.rememberEntry({
             scope: auth.scope,
             targetId: auth.targetId,
@@ -391,6 +401,7 @@ export async function registerMemoryTools(
           tctx,
         });
         if (!auth.ok) return { text: auth.error, isError: true };
+        if (auth.scope === "room") return { text: "Group corrections require human review.", isError: true };
         const globalScope = auth.scope === "team" || auth.scope === "user" ? "global" : null;
         if (globalScope && host.ctx.federation?.hasControlPlane()) {
           const res = await host.ctx.federation.mutateControlPlaneMemory({
@@ -474,6 +485,7 @@ export async function registerMemoryTools(
           tctx,
         });
         if (!auth.ok) return { text: auth.error, isError: true };
+        if (auth.scope === "room") return { text: "Retire group knowledge in group settings.", isError: true };
         const res = await host.service.forgetEntry({
           scope: auth.scope,
           targetId: auth.targetId,

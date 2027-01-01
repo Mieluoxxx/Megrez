@@ -12,6 +12,7 @@ import { parseBotAddress } from "./federation.js";
 import { Service } from "./runtime.js";
 import { MemoryStore, type MemoryScope } from "./memory.js";
 import { MemoryIndexStore } from "./memory-index.js";
+import { currentRequest } from "./group-memory/input.js";
 import { runMemoryIdleReview } from "./memory-reviewer.js";
 import { registerMemoryTools } from "./memory-tools.js";
 
@@ -819,7 +820,7 @@ export class MemoryService extends Service<MemoryServiceConfig> {
     query: string;
   }): string | null {
     if (!this.autoRecallEnabled) return null;
-    const clean = opts.query.trim();
+    const clean = (opts.isGroup ? currentRequest(opts.query)?.text ?? "" : opts.query).trim();
     if (clean.length < 2) return null;
 
     const hits = this.index.searchBm25({

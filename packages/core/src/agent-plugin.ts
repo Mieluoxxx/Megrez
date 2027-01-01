@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { groupInput, relevantAmbient } from "./group-memory/input.js";
+import { channelScope } from "./group-memory/store.js";
 import type { ImageAttachment } from "@mizar/sdk";
 import type { Context, Schema as SchemaType } from "cordis";
 
@@ -184,8 +187,9 @@ function resolveLifelineKey(
     };
   }
   const groupKey = `${session.platform}:${session.guildId || session.channelId}`;
+  const speaker = session.platform === "qq" ? ":speaker=" + encodeURIComponent(session.userId || session.messageId || randomUUID()) : "";
   return {
-    lifelineKey: `group:${groupKey}:${botId}`,
+    lifelineKey: `group:${groupKey}${speaker}:${botId}`,
     isGroup: true,
     roomId: groupKey,
   };
@@ -685,19 +689,7 @@ export function apply(
         );
       }
 
-      // Build clean input with optional channel ambient context, quote context, and trusted speaker header
-      const parts: string[] = [];
-      if (ext.megrezContextPrefix?.trim()) {
-        parts.push(ext.megrezContextPrefix.trim());
-      }
-      if (session.quote?.content || session.quote?.id) {
-        const qId = session.quote.id ? `#${session.quote.id} ` : "";
-        const qAuthor = session.quote.user?.name
-          ? `${session.quote.user.name}: `
-          : "";
-        const qBody = (session.quote.content || "(media)").slice(0, 1200);
-        parts.push(`[Replying to ${qId}${qAuthor}${qBody}]`);
-      }
+
       const prefix = formatSpeakerHeader({
         platform: session.platform,
         userId: session.userId,
@@ -706,8 +698,26 @@ export function apply(
         isGroup,
         isOwner: senderIsOwner,
       });
-      parts.push(`${prefix}${messageText || "(sent image)"}`);
-      const input = parts.join("\n");
+      const text = messageText || "(sent image)";
+      const quote = session.quote?.content || session.quote?.id ? {
+        id: session.quote.id, author: session.quote.user?.name, text: (session.quote.content || "(media)").slice(0, 1200),
+      } : undefined;
+      const actor = session.userId || randomUUID();
+      const source = session.messageId || randomUUID();
+      const request = {
+        speaker: prefix, source, text, quote, timestamp: session.timestamp,
+        ambient: relevantAmbient((ext.megrezAmbient ?? []).filter((line) => line.id !== quote?.id), actor, text),
+        channel: ext.megrezContextPrefix?.trim(),
+      };
+      const groups = ctx.megrezMemory?.index.groups;
+      const scope = channelScope(bot.id, roomId ?? "");
+      const question = isGroup && roomId && groups ? groups.begin(scope, actor, request, false) : undefined;
+      const packet = question && groups ? groups.context(question, bot.id) : undefined;
+      const input = isGroup ? groupInput(request, packet?.context ?? "") : [
+        request.channel,
+        quote ? "[Replying to " + (quote.id ? "#" + quote.id + " " : "") + (quote.author ? quote.author + ": " : "") + quote.text + "]" : undefined,
+        prefix + text,
+      ].filter(Boolean).join("\n");
 
       const sink = await createTurnSinkForSession(session);
       try {
@@ -731,6 +741,7 @@ export function apply(
           sink,
         });
 
+        let replyId: string | undefined;
         if (res.error && !res.deliveredViaStream) {
           logger.error(`Agent turn error (${lifelineKey}): ${res.error}`);
           await session.send(
@@ -760,9 +771,10 @@ export function apply(
             }
           }
           if (!handledByPlugin) {
-            await session.send(res.text);
+            replyId = (await session.send(res.text))[0];
           }
         }
+        if (groups && packet && !res.error) groups.complete(scope, packet, bot.id, res.text ?? "", replyId);
 
         if (ext.megrezOnTurnComplete?.length) {
           for (const cb of ext.megrezOnTurnComplete) {

@@ -19,7 +19,7 @@ export function roomMessageEvent(m: FederatedRoomMessage) {
     payload: {
       type: "assistant",
       ...sender,
-      blocks: [{ type: "text", text: `**${m.senderName}** \`${m.sender}\`\n\n${m.text}` }],
+      blocks: [{ type: "text", text: m.text }],
     },
   };
 }

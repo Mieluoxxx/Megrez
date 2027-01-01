@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { GroupMemory } from "./group-memory/store.js";
 
 import {
   canonicalizeRoomId,
@@ -165,6 +166,7 @@ function scoreBm25(
  */
 export class MemoryIndexStore {
   private readonly db: DatabaseSync;
+  readonly groups: GroupMemory;
   readonly dbPath: string;
   private cachedVersionSeqVal: number | null = null;
   private cachedTopicCount: number | null = null;
@@ -182,6 +184,7 @@ export class MemoryIndexStore {
     this.db.exec("PRAGMA temp_store = MEMORY;");
     this.db.exec("PRAGMA cache_size = -16000;");
     this.initSchema();
+    this.groups = new GroupMemory(this.db);
   }
 
   private initSchema(): void {

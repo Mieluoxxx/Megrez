@@ -26,7 +26,9 @@ import {
 import { Logger } from "./runtime.js";
 import { roomMessageEvent } from "./rooms/events.js";
 import * as roomStore from "./rooms/control-store.js";
-import { mentionedMembers, recentRoomContext } from "./rooms/routing.js";
+import { resolveRoomTargets } from "./rooms/routing.js";
+import { GroupMemory } from "./group-memory/store.js";
+import { ensureStewardColumn, roomSettings, updateRoom } from "./rooms/settings.js";
 import { dispatchControlRoom } from "./rooms/control-delivery.js";
 
 const logger = new Logger("megrez:control-plane");
@@ -76,6 +78,7 @@ export interface MailboxEntry {
 interface TcpClient {
   socket: net.Socket;
   authed: boolean;
+  owner: boolean;
   roomId: string | null;
 }
 
@@ -440,6 +443,7 @@ export class MegrezControlPlane {
   readonly advertiseHost: string;
 
   private readonly db: DatabaseSync;
+  readonly groupMemory: GroupMemory;
   readonly memoryStore: ControlPlaneMemoryStore;
   private readonly hostOnlineTtlMs: number;
   private httpServer: http.Server | null = null;
@@ -472,6 +476,7 @@ export class MegrezControlPlane {
       mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     }
     this.db = new DatabaseSync(dbPath);
+    this.groupMemory = new GroupMemory(this.db);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -491,6 +496,7 @@ export class MegrezControlPlane {
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         members_json TEXT NOT NULL,
+        steward TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -531,6 +537,7 @@ export class MegrezControlPlane {
         revoked_at INTEGER
       );
     `);
+    ensureStewardColumn(this.db, "cp_rooms");
     this.ensureDefaultButler();
     this.memoryStore = new ControlPlaneMemoryStore(this.db);
   }
@@ -1007,44 +1014,73 @@ export class MegrezControlPlane {
   }
 
   pullPendingMailbox(targetHost: string, limit = 20): MailboxEntry[] {
+    const now = Date.now();
     const rows = this.db
       .prepare(
         `SELECT id, target_host, target_bot, kind, payload_json, status, created_at, delivered_at
-         FROM cp_mailbox WHERE target_host = ? AND status = 'pending' ORDER BY created_at ASC LIMIT ?`,
+         FROM cp_mailbox WHERE target_host = ? AND (
+           (kind IN ('room_turn','peer_send') AND status='pending') OR
+           (kind='room_turn' AND status='delivered' AND delivered_at<=? AND json_extract(payload_json,'$.message_id') IS NOT NULL)
+         ) ORDER BY COALESCE(delivered_at,created_at),rowid LIMIT ?`,
       )
-      .all(targetHost.toLowerCase(), limit) as Array<Record<string, unknown>>;
-    const now = Date.now();
+      .all(targetHost.toLowerCase(), now - 150_000, limit) as Array<Record<string, unknown>>;
+    const items: MailboxEntry[] = [];
     for (const r of rows) {
-      this.db
-        .prepare(`UPDATE cp_mailbox SET status = 'delivered', delivered_at = ? WHERE id = ?`)
-        .run(now, String(r.id));
-    }
-    return rows.map((r) => ({
-      id: String(r.id),
-      targetHost: String(r.target_host),
-      targetBot: String(r.target_bot),
-      kind: String(r.kind) as "room_turn" | "peer_send",
-      payload: JSON.parse(String(r.payload_json || "{}")) as Record<string, unknown>,
-      status: "delivered",
-      createdAt: Number(r.created_at),
-      deliveredAt: now,
-    }));
-  }
-
-  ackMailbox(id: string, result?: { roomId?: string; sender?: string; senderName?: string; senderHost?: string; replyText?: string }): boolean {
-    const info = this.db
-      .prepare(`UPDATE cp_mailbox SET status = 'acked' WHERE id = ?`)
-      .run(id);
-    if (result?.roomId && result.replyText && result.sender) {
-      this.appendRoomMessage(result.roomId, {
-        sender: result.sender,
-        senderName: result.senderName || result.sender,
-        senderHost: result.senderHost || "remote",
-        role: "assistant",
-        text: result.replyText,
+      const payload = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
+      if (r.kind === "room_turn") {
+        const roomId = String(payload.room_id);
+        const member = r.target_bot + "@" + r.target_host;
+        if (!this.getRoom(roomId)?.members.includes(member)) {
+          this.db.prepare("DELETE FROM cp_mailbox WHERE id=?").run(String(r.id));
+          continue;
+        }
+        if (r.status === "pending") {
+          const packet = this.groupMemory.queuedContext(roomId, Number(payload.memory_event || 0), String(payload.text),
+            member, Array.isArray(payload.memory_hints) ? payload.memory_hints.map(String) : []);
+          payload.recent_context = packet.context;
+          payload.memory_evidence = packet.evidence;
+        }
+      }
+      this.db.prepare(`UPDATE cp_mailbox SET status='delivered', delivered_at=?, payload_json=? WHERE id=?`)
+        .run(now, JSON.stringify(payload), String(r.id));
+      items.push({
+        id: String(r.id), targetHost: String(r.target_host), targetBot: String(r.target_bot),
+        kind: String(r.kind) as MailboxEntry["kind"], payload, status: "delivered",
+        createdAt: Number(r.created_at), deliveredAt: now,
       });
     }
-    return Number(info.changes ?? 0) > 0;
+    return items;
+  }
+
+  ackMailbox(id: string, result?: { roomId?: string; sender?: string; senderName?: string; senderHost?: string; replyText?: string; failed?: boolean }, machine?: string): boolean {
+    const row = this.db.prepare(`SELECT target_host,target_bot,kind,payload_json FROM cp_mailbox
+      WHERE id=? AND kind IN ('room_turn','peer_send') AND status!='acked'`).get(id);
+    if (!row || (machine && row.target_host !== machine)) return false;
+    if (row.kind === "room_turn") {
+      const payload = JSON.parse(String(row.payload_json));
+      const roomId = String(payload.room_id);
+      const member = row.target_bot + "@" + row.target_host;
+      if (!this.getRoom(roomId)?.members.includes(member)) return false;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const reply = result?.replyText ? roomStore.appendMessage(this.db, roomId, {
+          sender: member, senderName: result.senderName || String(row.target_bot),
+          senderHost: String(row.target_host), role: result.failed ? "system" : "assistant", text: result.replyText,
+        }) : null;
+        if (!result?.failed && payload.memory_event) this.groupMemory.complete(roomId, {
+          event: payload.memory_event, evidence: payload.memory_evidence, context: "",
+        }, member, result?.replyText ?? "", reply ? String(reply.seq) : undefined);
+        this.db.prepare("UPDATE cp_mailbox SET status='acked' WHERE id=?").run(id);
+        this.db.exec("COMMIT");
+        if (reply) this.notifyRoomMessage(roomId, reply);
+        return true;
+      } catch (err) {
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+    this.db.prepare("UPDATE cp_mailbox SET status='acked' WHERE id=?").run(id);
+    return true;
   }
 
   // ── Authoritative Cross-Host Group Rooms ──
@@ -1057,11 +1093,34 @@ export class MegrezControlPlane {
     return roomStore.getRoom(this.db, roomId);
   }
 
-  createRoom(opts: { name: string; members: string[] }): FederatedRoomRecord {
-    return roomStore.createRoom(this.db, opts);
+  createRoom(opts: Record<string, unknown>): FederatedRoomRecord {
+    const room = roomStore.createRoom(this.db, roomSettings(opts));
+    this.broadcastRoomUpdate(room);
+    return room;
+  }
+
+  updateRoom(roomId: string, patch: Record<string, unknown>): FederatedRoomRecord {
+    const current = this.getRoom(roomId);
+    if (!current) throw new Error("Room not found: " + roomId);
+    const room = updateRoom(this.db, "cp_rooms", current, roomSettings(patch, current));
+    for (const member of current.members) {
+      if (room.members.includes(member)) continue;
+      this.groupMemory.forget(roomId, member);
+      this.db.prepare(`DELETE FROM cp_mailbox WHERE kind='room_turn' AND json_extract(payload_json,'$.room_id')=?
+        AND target_bot || '@' || target_host=? AND status!='acked'`).run(roomId, member);
+    }
+    this.broadcastRoomUpdate(room);
+    return room;
+  }
+
+  private broadcastRoomUpdate(room: FederatedRoomRecord) {
+    this.broadcastToRoom(room.id, "room.updated", { room });
+    if (this.sseClients.size) this.sendFleetSse("fleet.snapshot", this.buildFleetSnapshot());
   }
 
   deleteRoom(roomId: string): boolean {
+    this.groupMemory.forget(roomId);
+    this.db.prepare("DELETE FROM cp_mailbox WHERE kind='room_turn' AND json_extract(payload_json,'$.room_id')=?").run(roomId);
     return roomStore.deleteRoom(this.db, roomId);
   }
 
@@ -1074,19 +1133,16 @@ export class MegrezControlPlane {
     msg: Omit<FederatedRoomMessage, "id" | "roomId" | "seq" | "createdAt">,
   ): FederatedRoomMessage {
     const full = roomStore.appendMessage(this.db, roomId, msg);
+    this.notifyRoomMessage(roomId, full);
+    return full;
+  }
+
+  private notifyRoomMessage(roomId: string, full: FederatedRoomMessage) {
     this.broadcastToRoom(roomId, "event.committed", {
       session_id: `room:${roomId}`,
       ...roomMessageEvent(full),
     });
     this.broadcastToRoom(roomId, "room.message", { room_id: roomId, message: full });
-    return full;
-  }
-
-  private resolveTargets(room: FederatedRoomRecord, text: string, explicit?: string[]): string[] {
-    if (Array.isArray(explicit) && explicit.length > 0) {
-      return explicit.filter((t) => room.members.includes(t));
-    }
-    return mentionedMembers(room, text, (member) => parseBotAddress(member, "").botId);
   }
 
   async postToRoom(
@@ -1098,7 +1154,7 @@ export class MegrezControlPlane {
     const text = String(opts.text || "").trim();
     if (!text) throw new Error("Message text is required");
 
-    const recentContext = recentRoomContext(this.listRoomMessages(roomId, 12));
+    const targets = resolveRoomTargets(room, text, opts.targets);
 
     const userMessage = this.appendRoomMessage(roomId, {
       sender: opts.sender || "owner",
@@ -1108,9 +1164,12 @@ export class MegrezControlPlane {
       text,
     });
 
-    const targets = this.resolveTargets(room, text, opts.targets);
     const { tasks, queued, replies } = dispatchControlRoom(this, {
-      room, roomId, text, userMessage, recentContext, targets,
+      room, roomId, text, userMessage, targets,
+      memory: this.groupMemory,
+      question: this.groupMemory.begin(roomId, "project", {
+        speaker: userMessage.sender, source: String(userMessage.seq), text,
+      }, true),
       parseAddress: (member) => parseBotAddress(member, ""),
       stopped: () => this.stopped,
       callHost: callHostTcpRpc,
@@ -1257,6 +1316,7 @@ export class MegrezControlPlane {
         id: r.id,
         name: r.name,
         members: r.members,
+        steward: r.steward,
         anchor_host: process.env.MEGREZ_CP_HOST_ID?.trim() || "control-plane",
         tcp_addr: roomTcpAddr,
         rpc_token: this.ownerToken,
@@ -1547,10 +1607,7 @@ export class MegrezControlPlane {
 
       if (method === "POST" && url.pathname === "/v1/rooms") {
         const body = await readJsonBody(req);
-        const room = this.createRoom({
-          name: String(body.name || ""),
-          members: Array.isArray(body.members) ? body.members.map(String) : [],
-        });
+        const room = this.createRoom(body);
         return this.sendJson(res, 201, {
           ok: true,
           room,
@@ -1564,6 +1621,11 @@ export class MegrezControlPlane {
       if (roomMatch) {
         const roomId = decodeURIComponent(roomMatch[1]!);
         const isMessages = Boolean(roomMatch[2]);
+        if (!isMessages && method === "PATCH") {
+          if (auth.role !== "owner") return this.sendJson(res, 403, { error: "Owner required" });
+          const room = this.updateRoom(roomId, await readJsonBody(req));
+          return this.sendJson(res, 200, { ok: true, room });
+        }
         if (!isMessages && method === "DELETE") {
           const deleted = this.deleteRoom(roomId);
           return this.sendJson(res, 200, { ok: true, deleted });
@@ -1598,7 +1660,8 @@ export class MegrezControlPlane {
         const targetHost = String(body.target_host || "").trim().toLowerCase();
         const targetBot = String(body.target_bot || "chief").trim();
         if (!targetHost) throw new Error("target_host is required");
-        const kind = body.kind === "room_turn" ? "room_turn" : "peer_send";
+        if (body.kind === "room_turn") throw new Error("Send group messages through the room");
+        const kind = "peer_send";
         const payload = (body.payload && typeof body.payload === "object" ? body.payload : {
           bot_id: targetBot,
           from: String(body.from || "peer"),
@@ -1616,7 +1679,8 @@ export class MegrezControlPlane {
           senderName: typeof body.sender_name === "string" ? body.sender_name : undefined,
           senderHost: typeof body.sender_host === "string" ? body.sender_host : undefined,
           replyText: typeof body.reply_text === "string" ? body.reply_text : undefined,
-        });
+          failed: body.failed === true,
+        }, auth.role === "machine" ? auth.hostId : undefined);
         return this.sendJson(res, 200, { ok: true, acked });
       }
 
@@ -1652,6 +1716,10 @@ export class MegrezControlPlane {
         }
       }
     }
+    this.sendFleetSse(method, params);
+  }
+
+  private sendFleetSse(method: string, params: Record<string, unknown>) {
     if (this.sseClients.size > 0) {
       const sseFrame = `event: ${method}\ndata: ${JSON.stringify(params)}\n\n`;
       for (const res of this.sseClients) {
@@ -1693,7 +1761,7 @@ export class MegrezControlPlane {
   }
 
   private handleTcpSocket(socket: net.Socket): void {
-    const client: TcpClient = { socket, authed: false, roomId: null };
+    const client: TcpClient = { socket, authed: false, owner: false, roomId: null };
     this.tcpClients.add(client);
     let buf = "";
 
@@ -1755,6 +1823,7 @@ export class MegrezControlPlane {
         throw new Error("Invalid or revoked control-plane token");
       }
       client.authed = true;
+      client.owner = auth.role === "owner";
       client.roomId = typeof params.room_id === "string" && params.room_id.trim() ? params.room_id.trim() : null;
       const includeSnapshot = Boolean(params.include_snapshot);
       return {
@@ -1778,13 +1847,18 @@ export class MegrezControlPlane {
       case "room.list":
         return { ok: true, rooms: this.listRooms() };
       case "room.create":
-        return {
-          ok: true,
-          room: this.createRoom({
-            name: String(params.name || ""),
-            members: Array.isArray(params.members) ? params.members.map(String) : [],
-          }),
-        };
+        return { ok: true, room: this.createRoom(params) };
+      case "room.memory": {
+        if (!client.owner) throw new Error("Owner required");
+        const roomId = client.roomId || String(params.room_id || "");
+        if (!this.getRoom(roomId)) throw new Error("Unknown room");
+        return this.groupMemory.manage(roomId, params);
+      }
+      case "room.update": {
+        if (!client.owner) throw new Error("Owner required");
+        const roomId = client.roomId || String(params.room_id || "");
+        return { ok: true, room: this.updateRoom(roomId, params) };
+      }
       case "room.delete":
         return { ok: true, deleted: this.deleteRoom(String(params.room_id || "")) };
       case "room.history": {

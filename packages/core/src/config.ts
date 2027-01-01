@@ -77,7 +77,7 @@ export interface MegrezSessionExtensions {
   megrezSuppressTurn?: boolean;
   /** Read-only snapshot of recent ambient group lines (for semantic wakeup classification) */
   megrezRecentGroupLines?: string[];
-  /** Callback exposed by channel enhancer to promote a non-explicit message into a full group turn (drains `<group_context>` + checks rate limit) */
+  megrezAmbient?: Array<{ id: string; sender: string; line: string }>;
   megrezPromoteGroupTurn?: () => boolean;
   /** Optional outbound reply interceptors invoked before `session.send(res.text)`. Returning `{ handled: true }` suppresses the text bubble (e.g. converted to voice or deduplicated). */
   megrezBeforeSendReply?: Array<

@@ -24,7 +24,11 @@ import type {
 } from "./control-plane-memory.js";
 import { Logger, Service } from "./runtime.js";
 import * as roomStore from "./rooms/federation-store.js";
-import { mentionedMembers, recentRoomContext } from "./rooms/routing.js";
+import { resolveRoomTargets } from "./rooms/routing.js";
+import { GroupMemory } from "./group-memory/store.js";
+import { RoomTurnLedger } from "./rooms/turn-ledger.js";
+import { groupInput } from "./group-memory/input.js";
+import { ensureStewardColumn, roomSettings, updateRoom } from "./rooms/settings.js";
 import { dispatchFederatedRoom } from "./rooms/federation-delivery.js";
 import {
   buildDelegationPrompt,
@@ -72,7 +76,7 @@ export interface HostDocPayload {
   control_socket: string | null;
   pid: number;
   bots: HostBotSummary[];
-  rooms: Array<{ id: string; name: string; members: string[]; anchorHost: string }>;
+  rooms: Array<{ id: string; name: string; members: string[]; steward: string | null; anchorHost: string }>;
   updated_at: number;
 }
 
@@ -85,7 +89,7 @@ export interface DiscoveredPeer {
   token: string | null;
   controlSocket: string | null;
   bots: HostBotSummary[];
-  rooms: Array<{ id: string; name: string; members: string[]; anchorHost: string }>;
+  rooms: Array<{ id: string; name: string; members: string[]; steward: string | null; anchorHost: string }>;
   updatedAt: number;
 }
 
@@ -93,6 +97,7 @@ export interface FederatedRoomRecord {
   id: string;
   name: string;
   anchorHost: string;
+  steward: string | null;
   members: string[]; // canonical `<botId>@<hostId>`
   createdAt: number;
   updatedAt: number;
@@ -382,6 +387,8 @@ export class FederationService extends Service<FederationServiceConfig> {
   readonly homeDir: string;
   private readonly enableHerdrCore: boolean;
   private readonly db: DatabaseSync;
+  readonly groupMemory: GroupMemory;
+  private readonly turns: RoomTurnLedger;
   private stopped = false;
   private hc: HcClient | null = null;
   private peersCache: { at: number; peers: DiscoveredPeer[] } | null = null;
@@ -429,6 +436,8 @@ export class FederationService extends Service<FederationServiceConfig> {
       mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.groupMemory = new GroupMemory(this.db);
+    this.turns = new RoomTurnLedger(this.db);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -438,6 +447,7 @@ export class FederationService extends Service<FederationServiceConfig> {
         name TEXT NOT NULL,
         anchor_host TEXT NOT NULL,
         members_json TEXT NOT NULL,
+        steward TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -457,6 +467,7 @@ export class FederationService extends Service<FederationServiceConfig> {
       CREATE INDEX IF NOT EXISTS idx_fed_room_msgs_room_seq
         ON fed_room_messages(room_id, seq);
     `);
+    ensureStewardColumn(this.db, "fed_rooms");
   }
 
   onRoomEvent(fn: (event: string, payload: Record<string, unknown>) => void): () => void {
@@ -800,7 +811,7 @@ export class FederationService extends Service<FederationServiceConfig> {
       text?: string;
       error?: string;
     };
-    const replyText = String(result?.text ?? result?.error ?? "").trim();
+    const replyText = String(result?.error || result?.text || "").trim();
     await fetch(`${this.cpUrl}/v1/mailbox/ack`, {
       method: "POST",
       headers: {
@@ -809,6 +820,7 @@ export class FederationService extends Service<FederationServiceConfig> {
       },
       body: JSON.stringify({
         id: item.id,
+        failed: Boolean(result.error),
         room_id: typeof item.payload.room_id === "string" ? item.payload.room_id : undefined,
         sender: `${item.targetBot}@${this.hostId}`,
         sender_name: result?.bot_name || item.targetBot,
@@ -944,6 +956,7 @@ export class FederationService extends Service<FederationServiceConfig> {
         id: r.id,
         name: r.name,
         members: r.members,
+        steward: r.steward,
         anchorHost: r.anchorHost,
       })),
       updated_at: Date.now(),
@@ -1207,6 +1220,13 @@ export class FederationService extends Service<FederationServiceConfig> {
     return (parsed.result ?? parsed) as T;
   }
 
+  private resolvePeerBot(botId: string) {
+    const team = this.ctx.team;
+    const bot = botId ? team?.findBotByRef(botId) : team?.getDefaultBot();
+    if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+    return bot;
+  }
+
   async handleIncomingPeerRpc(
     method: string,
     params: Record<string, unknown> = {},
@@ -1225,41 +1245,43 @@ export class FederationService extends Service<FederationServiceConfig> {
         const fromLabel = String(params.from ?? "owner").trim();
         const text = String(params.text ?? "").trim();
         const recentContext = String(params.recent_context ?? "").trim();
-        const bot = this.ctx.team?.findBotByRef(botId) ?? this.ctx.team?.getDefaultBot();
-        if (!bot) throw new Error(`Bot "${botId}" not found on host "${this.hostId}"`);
+        const bot = this.resolvePeerBot(botId);
         const lifelineKey = `room:fed:${roomId}:${bot.id}`;
-        const inputLines = [
-          `[Federated Room "${roomName}" (${roomId}) · from ${fromLabel}]`,
-          ...(recentContext ? [`<room_recent>\n${recentContext}\n</room_recent>`] : []),
-          text,
-          `Reply directly and concisely as ${bot.name} (${bot.id}@${this.hostId}). If nothing needs your input, reply [PASS].`,
-        ];
-        const res = await this.ctx.lifeline.sendTurn({
-          lifelineKey,
-          bot,
-          isMainBot: this.ctx.team?.isMainBot(bot.id),
-          isGroup: true,
-          roomId: `fed:${roomId}`,
-          platform: "federation",
-          channelId: roomId,
-          userId: fromLabel,
-          userName: fromLabel,
-          isOwner: true,
-          allowHostToolsInGroup: true,
-          input: inputLines.join("\n\n"),
-          extraPromptSection: this.ctx.team?.getExtraPromptForBot(bot.id),
-          disabledTools: this.ctx.team?.getDisabledToolsForBot(bot.id),
-          preTurnNotices: this.ctx.team?.consumePendingNotesForBot(bot.id),
+        const input = groupInput({
+          speaker: fromLabel, text, source: String(params.message_seq ?? ""),
+          channel: "Federated Room: " + roomName + " (" + roomId + ")",
+        }, recentContext);
+        const messageId = String(params.message_id || "");
+        if (!messageId) throw new Error("Missing room message id");
+        const key = JSON.stringify([params.anchor_host, roomId, bot.id, messageId]);
+        return this.turns.run(key, async () => {
+          const res = await this.ctx.lifeline.sendTurn({
+            lifelineKey,
+            bot,
+            isMainBot: this.ctx.team?.isMainBot(bot.id),
+            isGroup: true,
+            roomId: `fed:${roomId}`,
+            platform: "federation",
+            channelId: roomId,
+            userId: fromLabel,
+            userName: fromLabel,
+            isOwner: true,
+            allowHostToolsInGroup: true,
+            input: input + "\nReply concisely as " + bot.name + ". If nothing needs your input, reply [PASS].",
+            extraPromptSection: this.ctx.team?.getExtraPromptForBot(bot.id),
+            disabledTools: this.ctx.team?.getDisabledToolsForBot(bot.id),
+            preTurnNotices: this.ctx.team?.consumePendingNotesForBot(bot.id),
+          });
+          return {
+            ok: !res.error,
+            bot_id: bot.id,
+            bot_name: bot.name,
+            host_id: this.hostId,
+            address: `${bot.id}@${this.hostId}`,
+            text: (res.text ?? "").trim(),
+            error: res.error ?? null,
+          };
         });
-        return {
-          ok: !res.error,
-          bot_id: bot.id,
-          bot_name: bot.name,
-          host_id: this.hostId,
-          address: `${bot.id}@${this.hostId}`,
-          text: (res.text ?? "").trim(),
-          error: res.error ?? null,
-        };
       }
 
       case "peer.send":
@@ -1506,34 +1528,20 @@ export class FederationService extends Service<FederationServiceConfig> {
     return roomStore.getRoom(this.db, roomId);
   }
 
-  createRoom(opts: { name: string; members: string[] }): FederatedRoomRecord {
-    const name = String(opts.name ?? "").trim();
-    if (!name) throw new Error("Room name is required");
-    const members = Array.from(
-      new Set(
-        (opts.members ?? [])
-          .map((m) => parseBotAddress(m, this.hostId).canonical)
-          .filter((m) => !m.startsWith("@")),
-      ),
-    );
-    if (members.length === 0) throw new Error("Room must have at least one bot member");
-    const rec = roomStore.insertRoom(this.db, this.hostId, name, members);
+  createRoom(opts: Record<string, unknown>): FederatedRoomRecord {
+    const rec = roomStore.insertRoom(this.db, this.hostId, roomSettings(opts, undefined, this.hostId));
     this.emitRoomEvent("room.updated", { room: rec });
     void this.advertiseLocalHost().catch(() => undefined);
     return rec;
   }
 
-  updateRoomMembers(roomId: string, members: string[]): FederatedRoomRecord {
+  updateRoom(roomId: string, patch: Record<string, unknown>): FederatedRoomRecord {
     const existing = this.getRoom(roomId);
-    if (!existing) throw new Error(`Room "${roomId}" not found`);
-    const next = Array.from(
-      new Set(
-        members
-          .map((m) => parseBotAddress(m, this.hostId).canonical)
-          .filter((m) => !m.startsWith("@")),
-      ),
-    );
-    const updated = roomStore.updateMembers(this.db, existing, roomId, next);
+    if (!existing) throw new Error("Room not found: " + roomId);
+    const updated = updateRoom(this.db, "fed_rooms", existing, roomSettings(patch, existing, this.hostId));
+    for (const member of existing.members) {
+      if (!updated.members.includes(member)) this.groupMemory.forget(roomId, member);
+    }
     this.emitRoomEvent("room.updated", { room: updated });
     void this.advertiseLocalHost().catch(() => undefined);
     return updated;
@@ -1541,6 +1549,7 @@ export class FederationService extends Service<FederationServiceConfig> {
 
   deleteRoom(roomId: string): boolean {
     if (roomStore.deleteRoom(this.db, roomId)) {
+      this.groupMemory.forget(roomId);
       this.emitRoomEvent("room.deleted", { room_id: roomId });
       void this.advertiseLocalHost().catch(() => undefined);
       return true;
@@ -1574,14 +1583,6 @@ export class FederationService extends Service<FederationServiceConfig> {
     return full;
   }
 
-  private resolveTargetMembers(room: FederatedRoomRecord, text: string, explicitTargets?: string[]): string[] {
-    if (Array.isArray(explicitTargets) && explicitTargets.length > 0) {
-      return explicitTargets
-        .map((t) => parseBotAddress(t, this.hostId).canonical)
-        .filter((c) => room.members.includes(c));
-    }
-    return mentionedMembers(room, text, (member) => parseBotAddress(member, this.hostId).botId);
-  }
 
   async postToRoom(
     roomId: string,
@@ -1598,7 +1599,7 @@ export class FederationService extends Service<FederationServiceConfig> {
     const text = String(opts.text ?? "").trim();
     if (!text) throw new Error("Message text is required");
 
-    const recentContext = recentRoomContext(this.listRoomMessages(roomId, 12));
+    const targets = resolveRoomTargets(room, text, opts.targets);
 
     const userMessage = this.appendRoomMessage(roomId, {
       sender: opts.sender || "owner",
@@ -1608,9 +1609,12 @@ export class FederationService extends Service<FederationServiceConfig> {
       text,
     });
 
-    const targets = this.resolveTargetMembers(room, text, opts.targets);
     const { tasks, replies } = dispatchFederatedRoom(this, {
-      room, roomId, text, userMessage, recentContext, targets,
+      room, roomId, text, userMessage, targets,
+      memory: this.groupMemory,
+      question: this.groupMemory.begin(roomId, "project", {
+        speaker: userMessage.sender, source: String(userMessage.seq), text,
+      }, true),
       parseAddress: (member) => parseBotAddress(member, this.hostId),
       stopped: () => this.stopped,
       emit: (event, payload) => this.emitRoomEvent(event, payload),

@@ -7,6 +7,7 @@ type RoomRow = {
   name: string;
   anchor_host: string;
   members_json: string;
+  steward: string | null;
   created_at: number;
   updated_at: number;
 };
@@ -16,6 +17,7 @@ function roomFromRow(r: RoomRow): FederatedRoomRecord {
     id: r.id,
     name: r.name,
     anchorHost: r.anchor_host,
+    steward: r.steward,
     members: JSON.parse(r.members_json) as string[],
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -25,7 +27,7 @@ function roomFromRow(r: RoomRow): FederatedRoomRecord {
 export function listRooms(db: DatabaseSync): FederatedRoomRecord[] {
   const rows = db
     .prepare(
-      `SELECT id, name, anchor_host, members_json, created_at, updated_at
+      `SELECT id, name, anchor_host, members_json, steward, created_at, updated_at
          FROM fed_rooms ORDER BY updated_at DESC`,
     )
     .all() as RoomRow[];
@@ -35,32 +37,25 @@ export function listRooms(db: DatabaseSync): FederatedRoomRecord[] {
 export function getRoom(db: DatabaseSync, roomId: string): FederatedRoomRecord | null {
   const r = db
     .prepare(
-      `SELECT id, name, anchor_host, members_json, created_at, updated_at
+      `SELECT id, name, anchor_host, members_json, steward, created_at, updated_at
          FROM fed_rooms WHERE id = ?`,
     )
     .get(roomId) as RoomRow | undefined;
   return r ? roomFromRow(r) : null;
 }
 
-export function insertRoom(db: DatabaseSync, hostId: string, name: string, members: string[]): FederatedRoomRecord {
+export function insertRoom(db: DatabaseSync, hostId: string, { name, members, steward }: Pick<FederatedRoomRecord, "name" | "members" | "steward">): FederatedRoomRecord {
   const now = Date.now();
   const id = `room-${randomUUID().slice(0, 8)}`;
   db
     .prepare(
-      `INSERT INTO fed_rooms (id, name, anchor_host, members_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO fed_rooms (id, name, anchor_host, members_json, steward, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, name, hostId, JSON.stringify(members), now, now);
-  return { id, name, anchorHost: hostId, members, createdAt: now, updatedAt: now };
+    .run(id, name, hostId, JSON.stringify(members), steward, now, now);
+  return { id, name, anchorHost: hostId, members, steward, createdAt: now, updatedAt: now };
 }
 
-export function updateMembers(db: DatabaseSync, existing: FederatedRoomRecord, roomId: string, next: string[]) {
-  const now = Date.now();
-  db
-    .prepare(`UPDATE fed_rooms SET members_json = ?, updated_at = ? WHERE id = ?`)
-    .run(JSON.stringify(next), now, roomId);
-  return { ...existing, members: next, updatedAt: now };
-}
 
 export function deleteRoom(db: DatabaseSync, roomId: string): boolean {
   const info = db.prepare(`DELETE FROM fed_rooms WHERE id = ?`).run(roomId);

@@ -595,7 +595,7 @@ export class TeamService extends Service<TeamServiceConfig> {
       const parts = lifelineKey.slice("group:".length).split(":");
       if (parts.length >= 3) {
         const platform = parts[0]!;
-        const channelId = parts.slice(1, -1).join(":");
+        const channelId = parts.slice(1, parts.at(-2)?.startsWith("speaker=") ? -2 : -1).join(":");
         return {
           platform,
           channelId,

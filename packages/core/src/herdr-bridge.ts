@@ -20,6 +20,7 @@ import {
   DEFAULT_HERDR_BRIDGE_PORT,
   ensureMegrezApiToken,
   type FederatedRoomMessage,
+  type FederatedRoomRecord,
 } from "./federation.js";
 import { Logger, Service } from "./runtime.js";
 import { dispatchBotRpc } from "./herdr/bots.js";
@@ -627,6 +628,8 @@ export class HerdrBridgeService extends Service<HerdrBridgeConfig> {
             ...roomMessageEvent(payload.message as FederatedRoomMessage),
           });
           this.broadcastToRoom(payload.room_id, "room.message", payload);
+        } else if (event === "room.updated" && payload.room) {
+          this.broadcastToRoom((payload.room as FederatedRoomRecord).id, event, payload);
         } else if (event === "room.member_state" && typeof payload.room_id === "string") {
           const busy = payload.state === "thinking";
           this.broadcastToRoom(payload.room_id, "turn.state", {

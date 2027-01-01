@@ -11,13 +11,14 @@ interface FederationDispatch extends RoomDispatch {
 }
 
 export function dispatchFederatedRoom(
-  federation: Pick<FederationService, "callPeerRpc">,
+  federation: Pick<FederationService, "callPeerRpc" | "getRoom">,
   dispatch: FederationDispatch,
 ) {
-  const { room, roomId, text, userMessage, recentContext, targets, parseAddress, stopped, emit, append, warn } = dispatch;
+  const { room, roomId, text, userMessage, memory, question, targets, parseAddress, stopped, emit, append, warn } = dispatch;
   const replies: FederatedRoomMessage[] = [];
   const tasks = targets.map((memberAddr) => {
     const { botId, hostId } = parseAddress(memberAddr);
+    const packet = memory.context(question, memberAddr);
     emit("room.member_state", {
       room_id: roomId,
       member: memberAddr,
@@ -27,14 +28,20 @@ export function dispatchFederatedRoom(
       bot_id: botId,
       room_id: roomId,
       room_name: room.name,
+      anchor_host: room.anchorHost,
       from: `${userMessage.senderName} (${userMessage.sender})`,
       text,
-      recent_context: recentContext,
+      message_seq: userMessage.seq,
+      message_id: userMessage.id,
+      memory_event: packet.event,
+      memory_evidence: packet.evidence,
+      recent_context: packet.context,
     })
       .then((reply) => {
         if (stopped()) return;
+        if (!federation.getRoom(roomId)?.members.includes(memberAddr)) return;
         const body = String(reply?.text ?? "").trim();
-        if (body && !body.includes("[PASS]")) {
+        if (!reply?.error && body && !body.includes("[PASS]")) {
           const msg = append(roomId, {
             sender: memberAddr,
             senderName: reply?.bot_name || botId,
@@ -43,6 +50,7 @@ export function dispatchFederatedRoom(
             text: body,
           });
           replies.push(msg);
+          memory.complete(roomId, packet, memberAddr, body, String(msg.seq));
         } else if (reply?.error) {
           const msg = append(roomId, {
             sender: memberAddr,
@@ -52,6 +60,8 @@ export function dispatchFederatedRoom(
             text: `[Error from ${memberAddr}]: ${reply.error}`,
           });
           replies.push(msg);
+        } else if (reply?.ok) {
+          memory.complete(roomId, packet, memberAddr, "");
         }
       })
       .catch((err) => {
