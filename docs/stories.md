@@ -255,6 +255,12 @@
   - agy 会话 rollover（`startNewPart`）及 `session not found` 自动重建后，新会话 `systemPrompt` 仍包含完整冻结 `<memory>` 快照与 topic 列表，且旧会话游标被清理、新会话首轮不灌入历史 delta。
   - 群聊/联邦房间 agy 会话首建、换段与重建均严格排除 `team`/`user` 隐私记忆并正确加载对应 `room` 群聊记忆。
 
+## S19a. 离线发信与恢复收件（跨机 CLI）
+
+- **前置条件**：客户端与测试 Worker 已接入同一隔离控制面。先确认目标 Bot 在线，记录初始会话条数。
+- **操作步骤**：正常停止测试 Worker，等 Fleet 确认目标离线。仅执行一次 `megrez bot send <bot@host> "<唯一标记>" --json`，再启动同一 Worker，并等待至少两个心跳。恢复后另发一条在线消息作对照。
+- **可观测结果**：离线发送使用控制面 `POST /v1/mailbox/send`，返回 `queued: true` 与目标主机、Bot 均匹配的记录。重连后同一记录从 pending 变成 acked，远端历史中标记只出现一次。在线发送直接返回结果，不新增邮箱项。仅排队不能证明送达。
+
 ## S20. 主机心跳超时与恢复时的 Fleet 订阅（Agent / 终端）
 
 - **前置条件**：在本机启动隔离控制面，设置 `hostOnlineTtlMs=100`，同时保持 TCP `fleet.subscribe` 和 SSE `/v1/fleet/events` 连接。

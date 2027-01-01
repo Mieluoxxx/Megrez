@@ -408,14 +408,7 @@ async function resolveHostEndpoint(hostId?: string): Promise<{ hostId: string; h
   return { hostId: target.hostId, host: host!, port: Number(portStr || target.port || 7878), token: target.apiToken };
 }
 
-async function resolveBotEndpoint(ref: string, explicitHost?: string): Promise<{
-  botId: string;
-  hostId: string;
-  host: string;
-  port: number;
-  token: string;
-  online: boolean;
-}> {
+async function resolveBotTarget(ref: string, explicitHost?: string) {
   const parsed = parseTargetRef(ref, explicitHost);
   const fleet = await fetchFleetSnapshot();
   let match: Record<string, unknown> | undefined;
@@ -429,16 +422,24 @@ async function resolveBotEndpoint(ref: string, explicitHost?: string): Promise<{
       match = candidates.find((b) => b.host === fleet.local_host) ?? candidates[0];
     }
   }
+  return { parsed, match };
+}
+
+async function resolveBotEndpoint(ref: string, explicitHost?: string) {
+  return directBotEndpoint(await resolveBotTarget(ref, explicitHost));
+}
+
+async function directBotEndpoint({ parsed, match }: Awaited<ReturnType<typeof resolveBotTarget>>) {
   if (!match) {
     const ep = await resolveHostEndpoint(parsed.hostId);
-    return { botId: parsed.botId, ...ep, online: true };
+    return { botId: parsed.botId, ...ep };
   }
   const hostId = String(match.host);
   const tcpAddr = String(match.tcp_addr ?? "");
   const token = String(match.rpc_token ?? "");
   if (!tcpAddr || !token) {
     const ep = await resolveHostEndpoint(hostId);
-    return { botId: String(match.id), ...ep, online: !match.offline };
+    return { botId: String(match.id), ...ep };
   }
   const [host, portStr] = tcpAddr.split(":");
   return {
@@ -447,7 +448,6 @@ async function resolveBotEndpoint(ref: string, explicitHost?: string): Promise<{
     host: host!,
     port: Number(portStr || 7878),
     token,
-    online: !match.offline,
   };
 }
 
@@ -546,21 +546,24 @@ Subcommands:
     const rawRef = positional[0];
     const message = positional.slice(1).join(" ").trim();
     if (!rawRef || !message) throw new Error('Usage: megrez bot send <bot[@host]> "<message>"');
-    const ep = await resolveBotEndpoint(rawRef, typeof flags.host === "string" ? flags.host : undefined);
+    const target = await resolveBotTarget(rawRef, typeof flags.host === "string" ? flags.host : undefined);
     const from = typeof flags.from === "string" ? flags.from : "owner";
-    if (!ep.online && readControlPlaneConfig()) {
-      const queued = await callControlPlaneApi("/v1/mailbox/enqueue", {
+    if (target.match?.offline) {
+      const { host, id } = target.match;
+      const queued = await callControlPlaneApi("/v1/mailbox/send", {
         method: "POST",
         body: {
-          to: `${ep.botId}@${ep.hostId}`,
+          target_host: host,
+          target_bot: id,
           from,
           text: message,
         },
       });
       if (flags.json) console.log(JSON.stringify({ ok: true, queued: true, ...queued }, null, 2));
-      else console.log(`Host ${ep.hostId} is offline; queued in control-plane mailbox for ${ep.botId}@${ep.hostId}`);
+      else console.log(`Host ${host} is offline; queued in control-plane mailbox for ${id}@${host}`);
       return;
     }
+    const ep = await directBotEndpoint(target);
     const res = await callMegrezBridgeRpc<{ text?: string; error?: string }>({
       host: ep.host,
       port: ep.port,
